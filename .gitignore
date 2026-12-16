@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+*.local
+.DS_Store
+*.log
+.preview/
+.env
+.env.*
+!.env.example
+.reviewflow/
+*.sqlite*
+coverage/

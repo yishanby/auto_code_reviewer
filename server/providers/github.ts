@@ -1,0 +1,185 @@
+import { z } from 'zod'
+import type { Build, Check, Comment, Project, Settings, WorkItem } from '../../shared/model'
+import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
+import { messageOf } from '../system'
+
+export const githubQuery = `query ReviewFlow($owner:String!, $repo:String!, $after:String, $checks:Boolean!) {
+  viewer { login }
+  repository(owner:$owner,name:$repo) {
+    id defaultBranchRef { name }
+    pullRequests(states:[OPEN],first:15,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { endCursor hasNextPage }
+      nodes {
+        number title body url updatedAt isDraft isCrossRepository mergeable headRefName baseRefName headRefOid baseRefOid
+        additions deletions changedFiles author { login }
+        closingIssuesReferences(first:20) { nodes { number repository { nameWithOwner } } }
+        reviewRequests(first:50) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+        reviews(last:80) { pageInfo { hasPreviousPage } nodes { id author { login } state body updatedAt url commit { oid } } }
+        comments(last:100) { nodes { id body updatedAt url author { login } } }
+        reviewThreads(last:100) { nodes { isResolved isOutdated path line originalLine comments(first:50) {
+          nodes { id databaseId body updatedAt url author { login } }
+        } } }
+        commits(last:1) @include(if:$checks) { nodes { commit { statusCheckRollup { contexts(first:100) { nodes {
+          ... on CheckRun { name status conclusion detailsUrl }
+          ... on StatusContext { context state description targetUrl }
+        } } } } } }
+      }
+    }
+  }
+}`
+
+const optional = z.string().nullish()
+const author = z.object({ login: z.string() }).nullish()
+const commentSchema = z.object({ id: z.string(), databaseId: z.number().nullish(), author, state: optional, updatedAt: optional, body: optional, url: optional, commit: z.object({ oid: z.string() }).nullish() })
+const commentList = z.object({ nodes: z.array(commentSchema), pageInfo: z.object({ hasPreviousPage: z.boolean() }).optional() })
+const checkSchema = z.object({ name: optional, status: optional, conclusion: optional, detailsUrl: optional, context: optional, state: optional, description: optional, targetUrl: optional })
+const rollup = z.object({ contexts: z.object({ nodes: z.array(checkSchema) }) })
+const pull = z.object({
+  number: z.number().int().positive(), title: z.string(), body: optional, url: z.string(), updatedAt: z.string(), author,
+  isDraft: z.boolean(), isCrossRepository: z.boolean(), mergeable: optional, headRefName: z.string(), baseRefName: z.string(), headRefOid: z.string(), baseRefOid: z.string(),
+  additions: z.number(), deletions: z.number(), changedFiles: z.number(),
+  closingIssuesReferences: z.object({ nodes: z.array(z.object({ number: z.number(), repository: z.object({ nameWithOwner: z.string() }) })) }).nullish(),
+  reviews: commentList, comments: commentList,
+  reviewRequests: z.object({ nodes: z.array(z.object({ requestedReviewer: z.object({ login: optional, name: optional }).nullish() })) }).nullish(),
+  reviewThreads: z.object({ nodes: z.array(z.object({ isResolved: z.boolean(), isOutdated: z.boolean(), path: z.string(), line: z.number().nullish(), originalLine: z.number().nullish(), comments: commentList })) }),
+  commits: z.object({ nodes: z.array(z.object({ commit: z.object({ statusCheckRollup: rollup.nullish() }) })) }).optional(),
+})
+const graph = z.object({ data: z.object({ viewer: z.object({ login: z.string() }), repository: z.object({
+  id: z.string(), defaultBranchRef: z.object({ name: z.string() }).nullish(), pullRequests: z.object({
+    pageInfo: z.object({ endCursor: optional, hasNextPage: z.boolean() }), nodes: z.array(pull),
+  }),
+}) }) })
+
+const issuesSchema = z.array(z.object({
+  number: z.number().int().positive(), title: z.string(), body: optional, html_url: z.string(), updated_at: z.string(),
+  user: author, pull_request: z.unknown().optional(),
+}))
+
+function status(context: z.infer<typeof checkSchema>): Check {
+  const value = context.conclusion || context.state || context.status || ''
+  const result: Build = ['SUCCESS', 'NEUTRAL'].includes(value) ? 'passed' : ['SKIPPED', 'STALE'].includes(value) ? 'none' :
+    ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(value) ? 'failed' : 'running'
+  return { name: context.name || context.context || '检查', status: result, url: webLink(context.detailsUrl || context.targetUrl), detail: context.description || value }
+}
+
+function adapt(project: Project, data: z.infer<typeof pull>, current: string): WorkItem {
+  const authorName = data.author?.login ?? 'unknown'
+  const isMine = !!data.author && current.toLowerCase() === authorName.toLowerCase()
+  const approvals = new Map<string, boolean>()
+  let myApproval: WorkItem['myApproval'] = data.reviews.pageInfo?.hasPreviousPage ? 'unknown' : 'pending'
+  const comments: Comment[] = []
+  function note(row: z.infer<typeof commentSchema>, thread: string, location: string, resolved: boolean) {
+    const body = description(row.body)
+    if (!body.trim() || row.state === 'PENDING') return
+    const name = row.author?.login ?? 'unknown'
+    const incoming = !resolved && !!row.author && name.toLowerCase() !== current.toLowerCase() && !marker(body)
+    comments.push({ id: row.id, thread, author: name, body, location, updated: date(row.updatedAt ?? undefined), incoming, resolved, link: webLink(row.url) })
+  }
+  for (const review of data.reviews.nodes) {
+    if (review.author && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state ?? '')) {
+      approvals.set(review.author.login, review.state === 'APPROVED')
+      if (review.author.login.toLowerCase() === project.viewer?.toLowerCase()) {
+        if (review.state === 'APPROVED') myApproval = review.commit?.oid === data.headRefOid ? 'approved' : 'previous'
+        else myApproval = review.state === 'CHANGES_REQUESTED' ? 'changes' : 'pending'
+      }
+    }
+    note(review, '', '评审意见', review.state === 'DISMISSED')
+  }
+  for (const discussion of data.comments.nodes) note(discussion, '', 'PR 评论', false)
+  for (const thread of data.reviewThreads.nodes) {
+    const root = thread.comments.nodes[0]?.databaseId
+    const line = thread.line ?? thread.originalLine
+    for (const row of thread.comments.nodes) note(row, root ? String(root) : '', `${thread.path}${line ? `:${line}` : ''}`, thread.isResolved || thread.isOutdated)
+  }
+  const requests = data.reviewRequests?.nodes.flatMap(request => request.requestedReviewer?.login || request.requestedReviewer?.name || []) ?? []
+  return {
+    ...initialize(prId(project, data.number), project, isMine ? 'mine' : 'review', data.number),
+    title: data.title, description: description(data.body), author: authorName, authorId: authorName, url: webLink(data.url), updated: date(data.updatedAt),
+    source: data.headRefName, target: data.baseRefName, base: data.baseRefOid, head: data.headRefOid, draft: data.isDraft, fork: data.isCrossRepository,
+    conflict: data.mergeable === 'CONFLICTING', files: data.changedFiles, added: data.additions, removed: data.deletions,
+    checks: (data.commits?.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(status),
+    myApproval, approvals: [...approvals].filter(([, approved]) => approved).map(([name]) => name), requested: requests,
+    comments: comments.sort((left, right) => left.updated - right.updated),
+  }
+}
+
+export function github(project: Project, settings: Settings, api: Transport = transport(project, settings)): PlatformClient {
+  const [owner, repo] = project.slug.split('/')
+  const root = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  return {
+    async sync() {
+      const prs: WorkItem[] = []
+      const tasks: WorkItem[] = []
+      const links = new Map<number, string[]>()
+      let after: string | null = null
+      let checks = true
+      let warning = ''
+      let result = { ...project }
+      for (let page = 0; page < 40; page++) {
+        const query = () => api('/graphql', { query: githubQuery, variables: { owner, repo, after, checks } })
+        let raw = await query()
+        const errors = z.object({ errors: z.array(z.object({ message: z.string(), path: z.array(z.union([z.number(), z.string()])).optional() })) }).safeParse(raw)
+        if (errors.success && errors.data.errors.length) {
+          if (checks && errors.data.errors.every(error => error.path?.includes('statusCheckRollup'))) {
+            checks = false
+            warning = '当前身份无法读取检查状态。'
+            raw = await query()
+          } else throw new Error(`GitHub：${errors.data.errors[0].message}`)
+        }
+        const response = graph.parse(raw).data
+        const repository = response.repository
+        const current = project.user || response.viewer.login
+        result = { ...result, account: current, viewer: response.viewer.login, branch: repository.defaultBranchRef?.name, remoteId: repository.id }
+        for (const entry of repository.pullRequests.nodes) {
+          const pr = adapt(result, entry, current)
+          prs.push(pr)
+          if (pr.kind === 'mine' && !pr.fork) for (const issue of entry.closingIssuesReferences?.nodes ?? []) {
+            if (issue.repository.nameWithOwner.toLowerCase() === project.slug.toLowerCase()) links.set(issue.number, [...(links.get(issue.number) ?? []), pr.id])
+          }
+        }
+        const cursor = repository.pullRequests.pageInfo
+        if (!cursor.hasNextPage) break
+        if (!cursor.endCursor || page === 39) throw new Error('PR 列表超出单次同步上限，未替换原有数据。')
+        after = cursor.endCursor
+      }
+      let tasksRead = false
+      if (settings.pullIssues) {
+        try {
+          for (let page = 1; page <= 20; page++) {
+            const entries = issuesSchema.parse(await api(`${root}/issues?state=open&assignee=${encodeURIComponent(result.account!)}&per_page=100&page=${page}`))
+            for (const issue of entries) {
+              if (issue.pull_request) continue
+              const linksForIssue = links.get(issue.number) ?? []
+              const item = initialize(`${project.id}:issue:${issue.number}`, result, 'issue', issue.number)
+              tasks.push({ ...item, title: issue.title, description: description(issue.body), author: issue.user?.login ?? 'unknown',
+                url: webLink(issue.html_url), updated: date(issue.updated_at), matchedBy: 'Issue 所在仓库',
+                linked: linksForIssue.length === 1 ? linksForIssue[0] : undefined,
+                question: linksForIssue.length > 1 ? '关联了多个 PR，请确认要继续的 PR。' : undefined,
+                choices: linksForIssue.length > 1 ? linksForIssue : undefined })
+            }
+            if (entries.length < 100) { tasksRead = true; break }
+          }
+        } catch (error) { warning = `Issue 同步异常：${messageOf(error)}` }
+      }
+      return { project: result, prs, tasks, tasksRead, warning }
+    },
+    async checkHead(item) {
+      const remote = z.object({ state: z.string(), draft: z.boolean().optional(), head: z.object({ sha: z.string(), ref: optional }), user: author }).parse(await api(`${root}/pulls/${item.number}`))
+      if (remote.state !== 'open' || remote.draft) throw new Error('PR 已关闭或转为草稿。')
+      if (remote.head.ref && remote.head.ref !== item.source) throw new Error('PR 源分支已经变化。')
+      if (item.kind === 'mine' && remote.user && remote.user.login.toLowerCase() !== item.author.toLowerCase()) throw new Error('PR 作者已变化。')
+      return remote.head.sha
+    },
+    async review(item, body) {
+      await api(`${root}/pulls/${item.number}/reviews`, { body, event: 'COMMENT', commit_id: item.head })
+    },
+    async reply(item, comment, body) {
+      const path = comment.thread ? `${root}/pulls/${item.number}/comments/${comment.thread}/replies` : `${root}/issues/${item.number}/comments`
+      await api(path, { body: comment.thread ? body : `@${comment.author} ${body}` })
+    },
+    async createPr(task, head, base, body) {
+      const created = z.object({ number: z.number().int().positive(), html_url: z.string() }).parse(await api(`${root}/pulls`, { title: task.title, head, base, body }))
+      return { number: created.number, url: webLink(created.html_url)! }
+    },
+  }
+}

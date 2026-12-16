@@ -1,0 +1,188 @@
+import { z } from 'zod'
+import type { Build, Check, Comment, Project, Settings, WorkItem } from '../../shared/model'
+import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
+import { hash, messageOf } from '../system'
+
+const user = z.object({ id: z.string(), displayName: z.string().optional(), uniqueName: z.string().optional(), vote: z.number().optional() })
+const commit = z.object({ commitId: z.string() })
+const pull = z.object({
+  pullRequestId: z.number().int().positive(), status: z.string().optional(), title: z.string(), description: z.string().nullish(),
+  createdBy: user, reviewers: z.array(user).default([]), creationDate: z.string(), isDraft: z.boolean().optional(),
+  sourceRefName: z.string(), targetRefName: z.string(), lastMergeSourceCommit: commit.nullish(), lastMergeTargetCommit: commit.nullish(),
+  mergeStatus: z.string().optional(), forkSource: z.unknown().optional(),
+})
+const thread = z.object({
+  id: z.number(), status: z.union([z.string(), z.number()]).nullish(), isDeleted: z.boolean().optional(),
+  threadContext: z.object({ filePath: z.string().optional(), rightFileStart: z.object({ line: z.number() }).nullish() }).nullish(),
+  comments: z.array(z.object({
+    id: z.number(), author: user.nullish(), content: z.string().nullish(), commentType: z.union([z.number(), z.string()]).optional(),
+    isDeleted: z.boolean().optional(), lastUpdatedDate: z.string().optional(), publishedDate: z.string().optional(),
+  })).default([]),
+})
+const statusSchema = z.object({ state: z.string(), description: z.string().nullish(), targetUrl: z.string().nullish(), context: z.object({ name: z.string(), genre: z.string().optional() }), updatedDate: z.string().optional() })
+const buildSchema = z.object({ id: z.number(), status: z.string(), result: z.string().nullish(), definition: z.object({ id: z.number(), name: z.string() }), _links: z.object({ web: z.object({ href: z.string() }).optional() }).optional() })
+const ticketSchema = z.object({ id: z.number().int().positive(), fields: z.record(z.string(), z.unknown()), relations: z.array(z.object({ rel: z.string(), url: z.string() })).optional() })
+
+const text = (value: unknown) => typeof value === 'string' ? value : ''
+const display = (person: z.infer<typeof user>) => person.displayName || person.uniqueName || person.id
+const branch = (ref: string) => ref.replace(/^refs\/heads\//, '')
+const unwrap = <Schema extends z.ZodType>(schema: Schema, raw: unknown) => z.object({ value: z.array(schema) }).parse(raw).value
+
+function buildStatus(value: string): Build {
+  switch (value.toLowerCase()) {
+    case 'succeeded': return 'passed'
+    case 'failed': case 'error': case 'partiallysucceeded': case 'canceled': return 'failed'
+    case 'notapplicable': case 'notset': case 'none': return 'none'
+    default: return 'running'
+  }
+}
+
+function plain(source: string) {
+  return description(source.replace(/<\/?(?:div|p|li|br|h[1-6])[^>]*>/gi, '\n').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/\n{3,}/g, '\n\n').trim())
+}
+
+function adaptTask(project: Project, raw: z.infer<typeof ticketSchema>, projectPath: string): WorkItem {
+  const fields = raw.fields
+  const [organization, team] = project.slug.split('/')
+  const id = `ado:${hash(organization.toLowerCase()).slice(0, 12)}:task:${raw.id}`
+  const area = text(fields['System.AreaPath']).replaceAll('\\', '/') || team
+  const created = user.safeParse(fields['System.CreatedBy'])
+  const refs: { repo: string; number?: number; branch?: string }[] = []
+  for (const relation of raw.relations ?? []) {
+    if (relation.rel !== 'ArtifactLink') continue
+    let url = relation.url
+    try { url = decodeURIComponent(url) } catch { continue }
+    const pr = url.match(/^vstfs:\/\/\/Git\/PullRequestId\/[^/]+\/([^/]+)\/(\d+)$/i)
+    const ref = url.match(/^vstfs:\/\/\/Git\/Ref\/[^/]+\/([^/]+)\/GB(.+)$/i)
+    if (pr) refs.push({ repo: pr[1], number: Number(pr[2]) })
+    if (ref) refs.push({ repo: ref[1], branch: ref[2] })
+  }
+  const pulls = refs.filter(ref => ref.number)
+  const candidates = pulls.length ? pulls : refs
+  const link = candidates.length === 1 ? candidates[0] : undefined
+  return {
+    ...initialize(id, project, 'task', raw.id), project: '', area: `${organization}/${area}`,
+    title: text(fields['System.Title']) || `Task #${raw.id}`, author: created.success ? display(created.data) : '',
+    description: plain([text(fields['System.Description']), text(fields['Microsoft.VSTS.Common.AcceptanceCriteria'])].filter(Boolean).join('\n验收条件：\n')),
+    priority: Number(fields['Microsoft.VSTS.Common.Priority']) || undefined, updated: date(text(fields['System.ChangedDate'])),
+    url: `https://dev.azure.com${projectPath}/_workitems/edit/${raw.id}`, linkedRepo: link?.repo, linkedNumber: link?.number, linkedBranch: link?.branch,
+    question: candidates.length > 1 ? '任务存在多个关联，需确认唯一的目标仓库。' : undefined,
+  }
+}
+
+export function azure(project: Project, settings: Settings, api: Transport = transport(project, settings)): PlatformClient {
+  const [organization, team, repo] = project.slug.split('/').map(encodeURIComponent)
+  const projectPath = `/${organization}/${team}`
+  const root = `${projectPath}/_apis/git/repositories/${repo}`
+  const prRoot = `${root}/pullrequests`
+  const prLink = (number: number) => `https://dev.azure.com${projectPath}/_git/${repo}/pullrequest/${number}`
+  const path = (number: number) => `${prRoot}/${number}`
+  const request = (endpoint: string, body?: unknown) => api(`${endpoint}${endpoint.includes('?') ? '&' : '?'}api-version=7.1`, body)
+
+  async function getTasks(result: Project) {
+    const sql = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Task' AND [System.AssignedTo] = @Me AND [System.State] NOT IN ('Done', 'Closed', 'Removed', 'Resolved') ORDER BY [System.ChangedDate] DESC`
+    const query = z.object({ workItems: z.array(z.object({ id: z.number().int() })) }).parse(await request(`${projectPath}/_apis/wit/wiql`, { query: sql }))
+    const tasks: WorkItem[] = []
+    for (let offset = 0; offset < query.workItems.length; offset += 100) {
+      const ids = query.workItems.slice(offset, offset + 100).map(item => item.id).join(',')
+      const rows = unwrap(ticketSchema, await request(`${projectPath}/_apis/wit/workitems?ids=${ids}&$expand=Relations`))
+      for (const row of rows) tasks.push(adaptTask(result, row, projectPath))
+    }
+    return tasks
+  }
+
+  return {
+    async sync() {
+      const [metadata, connection] = await Promise.all([
+        request(root), api(`/${organization}/_apis/connectionData?connectOptions=1&api-version=7.1-preview.1`),
+      ])
+      const repository = z.object({ id: z.string(), defaultBranch: z.string().optional(), project: z.object({ id: z.string() }) }).parse(metadata)
+      const account = z.object({ authenticatedUser: user, authorizedUser: user.optional() }).parse(connection)
+      const current = project.user || account.authorizedUser?.id || account.authenticatedUser.id
+      const me = (person: z.infer<typeof user>) => [person.id, person.uniqueName].some(name => name?.toLowerCase() === current.toLowerCase())
+      const viewer = account.authorizedUser?.id || account.authenticatedUser.id
+      const result = { ...project, remoteId: repository.id, projectGuid: repository.project.id, account: current, viewer, branch: branch(repository.defaultBranch || 'refs/heads/main') }
+      const prs: WorkItem[] = []
+      let warning = ''
+      for (let offset = 0; ; offset += 50) {
+        if (offset >= 600) throw new Error('单次同步超过 600 个 PR。')
+        const page = unwrap(pull, await request(`${prRoot}?searchCriteria.status=active&$top=50&$skip=${offset}`))
+        for (const entry of page) {
+          const number = entry.pullRequestId
+          const [detailRaw, notes, statuses, builds] = await Promise.all([
+            request(path(number)), request(`${path(number)}/threads`),
+            request(`${path(number)}/statuses?latestOnly=true`).catch(() => { warning = '缺少 PR 状态读取权限或状态服务暂不可用。'; return { value: [] } }),
+            request(`${projectPath}/_apis/build/builds?branchName=${encodeURIComponent(`refs/pull/${number}/merge`)}&repositoryId=${encodeURIComponent(repository.id)}&repositoryType=TfsGit&$top=20`).catch(() => { warning = '无法读取流水线，请检查 Build 读取权限。'; return { value: [] } }),
+          ])
+          const detail = pull.parse(detailRaw)
+          if (detail.status && detail.status !== 'active') continue
+          const comments: Comment[] = []
+          let updated = date(detail.creationDate)
+          for (const group of unwrap(thread, notes)) {
+            if (group.isDeleted) continue
+            const resolved = !!group.status && !['active', 'pending', 'unknown', 1, 6].includes(group.status)
+            const location = group.threadContext?.filePath || 'PR 评论'
+            const line = group.threadContext?.rightFileStart?.line
+            for (const note of group.comments) {
+              const time = date(note.lastUpdatedDate ?? note.publishedDate)
+              updated = Math.max(updated, time)
+              if (note.isDeleted || !note.content || !note.author || !['text', 1, undefined].includes(note.commentType)) continue
+              comments.push({ id: `${group.id}:${note.id}`, thread: String(group.id), author: display(note.author), body: description(note.content),
+                updated: time, resolved, incoming: !resolved && !me(note.author) && !marker(note.content),
+                location: line ? `${location}:${line}` : location, link: `${prLink(number)}?discussionId=${group.id}` })
+            }
+          }
+          const checks: Check[] = []
+          const definitions = new Set<number>()
+          for (const build of unwrap(buildSchema, builds)) {
+            if (definitions.has(build.definition.id)) continue
+            definitions.add(build.definition.id)
+            checks.push({ name: build.definition.name, status: buildStatus(build.result || build.status), url: webLink(build._links?.web?.href) })
+          }
+          for (const status of unwrap(statusSchema, statuses)) {
+            checks.push({ name: status.context.name, status: buildStatus(status.state), detail: description(status.description), url: webLink(status.targetUrl) })
+          }
+          const vote = detail.reviewers.find(person => person.id.toLowerCase() === viewer.toLowerCase())?.vote || 0
+          prs.push({ ...initialize(prId(project, number), result, me(detail.createdBy) ? 'mine' : 'review', number),
+            myApproval: vote >= 5 ? 'approved' : vote < 0 ? 'changes' : 'pending',
+            title: detail.title, description: description(detail.description), updated, url: prLink(number), author: display(detail.createdBy),
+            authorId: detail.createdBy.uniqueName || detail.createdBy.id, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
+            head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
+            draft: detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
+            approvals: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) >= 5).map(display),
+            requested: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) < 5).map(display), comments, checks,
+          })
+        }
+        if (page.length < 50) break
+      }
+      let tasks: WorkItem[] = []
+      let tasksRead = false
+      if (settings.pullTasks) {
+        try { tasks = await getTasks(result); tasksRead = true } catch (error) { warning = `工作项同步失败：${messageOf(error)}` }
+      }
+      return { project: result, prs, tasks, warning, tasksRead }
+    },
+    async checkHead(item) {
+      const detail = pull.parse(await request(path(item.number)))
+      if (detail.status !== 'active' || detail.isDraft) throw new Error('PR 已关闭或转为草稿。')
+      if (branch(detail.sourceRefName) !== item.source) throw new Error('PR 源分支已经变化。')
+      return detail.lastMergeSourceCommit?.commitId ?? ''
+    },
+    async review(item, body) {
+      await request(`${path(item.number)}/threads`, { comments: [{ parentCommentId: 0, content: body, commentType: 1 }], status: 1 })
+    },
+    async reply(item, comment, body) {
+      await request(`${path(item.number)}/threads/${encodeURIComponent(comment.thread)}/comments`, { content: body, parentCommentId: Number(comment.id.split(':')[1]), commentType: 1 })
+    },
+    async createPr(task, head, base, body) {
+      const related = task.kind === 'task' && task.area?.split('/')[0].toLowerCase() === project.slug.split('/')[0].toLowerCase()
+      const response = await request(prRoot, {
+        title: task.title, description: body, sourceRefName: `refs/heads/${head}`, targetRefName: `refs/heads/${base}`,
+        ...(related ? { workItemRefs: [{ id: String(task.number) }] } : {}),
+      })
+      const number = z.object({ pullRequestId: z.number().int().positive() }).parse(response).pullRequestId
+      return { number, url: prLink(number) }
+    },
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "name": "reviewflow",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --import tsx server/main.ts --dev",
+    "check": "tsc --noEmit",
+    "build": "npm run check && vite build",
+    "start": "node --import tsx server/main.ts",
+    "preview": "npm start",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:codex": "node --import tsx --test tests/codex.smoke.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.14.1",
+    "@fontsource-variable/inter": "^5.3.1",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

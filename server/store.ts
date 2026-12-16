@@ -1,0 +1,137 @@
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import type { Checkout, Diagnostics, JobKind, Message, Project, Settings, Snapshot, TaskRun, WorkItem } from '../shared/model'
+import { clean, defaultRoot, hash, privateDirectory } from './system'
+
+interface Tables {
+  project: Project
+  item: WorkItem
+  run: TaskRun
+  tree: Checkout
+  session: { id: string; thread: string; project: string; writable: boolean }
+  publication: { id: string; state: 'sending' | 'sent'; result?: string }
+  config: Settings
+}
+
+export function defaults(): Settings {
+  return {
+    root: defaultRoot, interval: 180, autoReview: true, autoValidate: true, autoFix: true, autoReply: true,
+    pullIssues: true, pullTasks: true, autoImplement: true, authors: [], routes: {},
+    githubIdentity: process.env.REVIEWFLOW_GITHUB_TOKEN ? 'REVIEWFLOW_GITHUB_TOKEN' : 'gh',
+    azureIdentity: process.env.REVIEWFLOW_ADO_PAT ? 'REVIEWFLOW_ADO_PAT' : process.env.AZURE_DEVOPS_EXT_PAT ? 'AZURE_DEVOPS_EXT_PAT' : 'az',
+  }
+}
+
+export class Store {
+  db: DatabaseSync
+  version = Date.now()
+  readonly location: string
+  constructor(readonly home: string) {
+    this.location = home === ':memory:' ? home : join(privateDirectory(home), 'reviewflow.sqlite')
+    this.db = new DatabaseSync(this.location)
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
+      CREATE INDEX IF NOT EXISTS jobs_by_state ON records(json_extract(data,'$.state')) WHERE kind='run';
+      CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, time INTEGER NOT NULL, ref TEXT);
+      CREATE INDEX IF NOT EXISTS by_session ON messages(session,id);`)
+  }
+
+  get settings(): Settings {
+    return { ...defaults(), ...this.get('config', 'default') }
+  }
+
+  transaction<Result>(operation: () => Result): Result {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = operation()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  get<Key extends keyof Tables>(kind: Key, id: string): Tables[Key] | undefined {
+    const row = this.db.prepare('SELECT data FROM records WHERE kind=? AND id=?').get(kind, id)
+    if (row) return JSON.parse(String(row.data))
+  }
+
+  rows<Key extends keyof Tables>(kind: Key): Tables[Key][] {
+    return this.db.prepare('SELECT data FROM records WHERE kind=? ORDER BY rowid').all(kind).map(row => JSON.parse(String(row.data)))
+  }
+
+  put<Key extends keyof Tables>(kind: Key, value: Tables[Key]) {
+    const id = 'id' in value ? value.id : 'default'
+    this.db.prepare('INSERT INTO records(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data').run(kind, id, JSON.stringify(value))
+    this.version++
+  }
+
+  remove(kind: keyof Tables, id: string) {
+    this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run(kind, id)
+    this.version++
+  }
+
+  message(session: string, role: Message['role'], text: string, ref?: string) {
+    if (!text.trim()) return
+    this.db.prepare('INSERT INTO messages(session,role,text,time,ref) VALUES(?,?,?,?,?)').run(session, role, clean(text).slice(0, 32000), Date.now(), ref?.slice(0, 12) ?? null)
+    this.version++
+  }
+
+  messages(session?: string, limit = 500): Message[] {
+    const rows = session
+      ? this.db.prepare('SELECT * FROM messages WHERE session=? ORDER BY id DESC LIMIT ?').all(session, limit)
+      : this.db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT ?').all(limit)
+    return rows.reverse() as unknown as Message[]
+  }
+
+  search(query: string) {
+    return this.db.prepare('SELECT DISTINCT session FROM messages WHERE instr(lower(text),lower(?)) > 0 LIMIT 300').all(query).map(row => String(row.session))
+  }
+
+  queued(): TaskRun | undefined {
+    const row = this.db.prepare("SELECT data FROM records WHERE kind='run' AND json_extract(data,'$.state')='queued' ORDER BY rowid LIMIT 1").get()
+    return row ? JSON.parse(String(row.data)) : undefined
+  }
+
+  enqueue(item: WorkItem, kind: JobKind, key: string, input = '', automatic = true) {
+    const id = hash([item.id, kind, key].join('\0')).slice(0, 32)
+    const previous = this.get('run', id)
+    if (previous && previous.state !== 'superseded') return false
+    const run: TaskRun = { id, kind, item: item.id, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic }
+    this.put('run', run)
+    const current = this.get('item', item.id) ?? item
+    if (current.state !== 'running') this.put('item', { ...current, lastJob: id, state: 'queued', note: run.stage, question: undefined, choices: undefined })
+    return true
+  }
+
+  mergeHistory(from: string, to: string) {
+    if (from === to) return
+    this.db.prepare('UPDATE messages SET session=? WHERE session=?').run(to, from)
+    this.version++
+  }
+
+  recover() {
+    this.transaction(() => {
+      for (const job of this.rows('run')) {
+        if (job.state !== 'running') continue
+        const error = '上次执行中断。已保留工作树和历史，检查后可重试。'
+        this.put('run', { ...job, state: 'failed', error, stage: '已中断', finished: Date.now() })
+        const item = this.get('item', job.item)
+        if (item?.lastJob === job.id) this.put('item', { ...item, state: 'failed', note: error })
+        this.message(job.session, 'event', error)
+      }
+    })
+  }
+
+  snapshot(diagnostics: Diagnostics): Snapshot {
+    const jobs = this.rows('run').reverse().map(job => ({ ...job, input: '' }))
+    return {
+      version: this.version, settings: this.settings, projects: this.rows('project'), items: this.rows('item'),
+      jobs: jobs.filter((job, index) => index < 120 || ['running', 'queued'].includes(job.state)),
+      messages: this.messages(undefined, 300), trees: this.rows('tree'), diagnostics,
+    }
+  }
+
+  close() { this.db.close() }
+}

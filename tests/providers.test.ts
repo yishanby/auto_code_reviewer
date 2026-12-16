@@ -1,0 +1,175 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { github } from '../server/providers/github'
+import { azure } from '../server/providers/azure'
+import { defaults } from '../server/store'
+import { buildStatus } from '../shared/model'
+import { project } from './support'
+import { identity, validIdentity } from '../server/auth'
+import { type Transport } from '../server/providers/api'
+
+const settings = defaults()
+const githubRepo = project()
+const githubUser = { login: 'owner' }
+const sha = '1'.repeat(40)
+const ghPull = {
+  number: 314, title: 'Invite members', body: 'Update invite flow', author: githubUser, updatedAt: '2026-01-02T00:00:00Z',
+  url: 'https://github.com/example/repository/pull/314', isDraft: false, isCrossRepository: false, mergeable: 'CONFLICTING',
+  headRefName: 'changes', baseRefName: 'main', headRefOid: sha, baseRefOid: '0'.repeat(40), additions: 3, deletions: 2, changedFiles: 2,
+  closingIssuesReferences: { nodes: [{ number: 128, repository: { nameWithOwner: 'example/repository' } }] },
+  reviewRequests: { nodes: [{ requestedReviewer: { login: 'Robin' } }] },
+  reviews: { nodes: [
+    { id: 'review-1', author: { login: 'Chris' }, state: 'APPROVED', body: '' },
+    { id: 'review-2', author: { login: 'Mel' }, state: 'APPROVED', body: '' },
+    { id: 'review-3', author: { login: 'Chris' }, state: 'CHANGES_REQUESTED', body: 'Please check for duplicates.' },
+  ] },
+  comments: { nodes: [{ id: 'self', author: githubUser, body: 'Updated' }, { id: 'auto', author: { login: 'bot' }, body: '[ReviewFlow] Replied' }] },
+  reviewThreads: { nodes: [
+    { path: 'src/invite.ts', line: 7, isResolved: false, isOutdated: false, comments: { nodes: [{ id: 'inline', databaseId: 442, author: { login: 'Chris' }, body: 'Deduplicate normalized emails' }] } },
+    { path: 'src/invite.ts', line: 11, isResolved: true, isOutdated: false, comments: { nodes: [{ id: 'resolved', databaseId: 451, author: { login: 'Mel' }, body: 'Thanks' }] } },
+  ] },
+  commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [
+    { name: 'test', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/repository/actions/runs/987' },
+    { context: 'lint', state: 'SUCCESS' },
+  ] } } } }] },
+}
+
+function graph(pulls: unknown[], more = false) {
+  return { data: { viewer: githubUser, repository: { id: 'repo-id', defaultBranchRef: { name: 'main' },
+    pullRequests: { nodes: pulls, pageInfo: { hasNextPage: more, endCursor: more ? 'page-2' : null } } } } }
+}
+
+test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals, comments, and write paths', async () => {
+  const writes: { path: string; body: unknown }[] = []
+  const mock: Transport = async (path, data) => {
+    if (path === '/graphql') {
+      const { variables } = data as { variables: { after?: string } }
+      if (variables.after) return graph([{ ...ghPull, number: 315, author: { login: 'Chris' } }])
+      return graph([ghPull], true)
+    }
+    if (path.includes('/issues?')) {
+      assert.match(path, /assignee=owner/)
+      const row = { number: 128, title: 'Issue', html_url: 'https://github.com/example/repository/issues/128', updated_at: ghPull.updatedAt, user: githubUser }
+      return [row, { ...row, number: 400, pull_request: {} }]
+    }
+    if (path.endsWith('/pulls/314')) return { state: 'open', head: { sha } }
+    writes.push({ path, body: data })
+    return { number: 401, html_url: 'https://github.com/example/repository/pull/401' }
+  }
+  const client = github(githubRepo, settings, mock)
+  const feed = await client.sync(githubRepo, settings)
+  const [mine, other] = feed.prs
+  assert.equal(feed.prs.length, 2)
+  assert.equal(mine.kind, 'mine')
+  assert.equal(other.kind, 'review')
+  assert.equal(mine.conflict, true)
+  assert.equal(buildStatus(mine.checks), 'failed')
+  assert.deepEqual(mine.approvals, ['Mel'])
+  assert.deepEqual(mine.requested, ['Robin'])
+  assert.deepEqual(mine.comments.filter(comment => comment.incoming).map(note => note.id), ['review-3', 'inline'])
+  const inline = mine.comments.find(comment => comment.id === 'inline')!
+  assert.equal(inline.location, 'src/invite.ts:7')
+  assert.equal(feed.tasks.length, 1)
+  assert.equal(feed.tasks[0].linked, mine.id)
+  assert.equal(await client.checkHead(mine), sha)
+  assert.equal(writes.length, 0)
+  await client.reply(mine, inline, 'reply')
+  await client.review(other, 'findings')
+  const created = await client.createPr(feed.tasks[0], 'feature/change', 'main', 'test')
+  assert.equal(created.number, 401)
+  assert.match(writes[0].path, /pulls\/314\/comments\/442\/replies$/)
+  assert.deepEqual(writes[1].body, { body: 'findings', event: 'COMMENT', commit_id: sha })
+  assert.equal(writes[2].path, '/repos/example/repository/pulls')
+})
+
+test('GitHub: issue permission failure does not erase issues or prevent reading PRs', async () => {
+  const client = github(githubRepo, settings, async path => {
+    if (path === '/graphql') return graph([ghPull])
+    throw new Error('Missing Issues read permissions')
+  })
+  const result = await client.sync(githubRepo, settings)
+  assert.equal(result.tasksRead, false)
+  assert.equal(result.prs.length, 1)
+  assert.match(result.warning!, /Issues read/)
+})
+
+const azureRepo = project({ platform: 'azure', slug: 'org/Dev Team/console', id: 'azure' })
+const person = { id: 'me', displayName: 'Me', uniqueName: 'owner@example.invalid' }
+const reviewer = { id: 'reviewer', displayName: 'Taylor', vote: 10 }
+const adoPull = {
+  pullRequestId: 12, status: 'active', title: 'New component', createdBy: person, reviewers: [reviewer], creationDate: '2026-10-10T00:00:00Z',
+  sourceRefName: 'refs/heads/feat/action', targetRefName: 'refs/heads/main', lastMergeSourceCommit: { commitId: sha }, lastMergeTargetCommit: { commitId: 'f'.repeat(40) },
+}
+
+test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, checks and reply endpoint', async () => {
+  const writes: { path: string; body: unknown }[] = []
+  const mock: Transport = async (path, body) => {
+    if (path.includes('/connectionData?')) return { authenticatedUser: person }
+    assert.ok(path.includes('/org/Dev%20Team/'))
+    if (path.includes('repositories/console?')) return { id: 'repo-guid', project: { id: 'project-guid' }, defaultBranch: 'refs/heads/main' }
+    if (path.includes('searchCriteria.status=active')) return { value: [adoPull] }
+    if (path.includes('/pullrequests/12?')) return adoPull
+    if (path.includes('/threads?') && !body) return { value: [
+      { id: 6, status: 'active', threadContext: { filePath: '/app.ts', rightFileStart: { line: 45 } }, comments: [
+        { id: 1, content: 'Please rename', author: reviewer, commentType: 'text' }, { id: 2, content: 'system update', author: reviewer, commentType: 'system' },
+      ] },
+      { id: 9, status: 'fixed', comments: [{ id: 2, content: 'resolved', author: reviewer, commentType: 'text' }] },
+    ] }
+    if (path.includes('/statuses?')) return { value: [{ context: { name: 'lint' }, state: 'succeeded' }] }
+    if (path.includes('/builds?')) return { value: [
+      { id: 55, definition: { id: 2, name: 'ci' }, status: 'completed', result: 'failed' },
+      { id: 44, definition: { id: 2, name: 'ci' }, status: 'completed', result: 'succeeded' },
+    ] }
+    if (path.includes('/wiql?')) { assert.match(JSON.stringify(body), /@Me/); return { workItems: [{ id: 1234 }] } }
+    if (path.includes('/workitems?')) return { value: [{ id: 1234, fields: {
+      'System.Title': 'Add dates', 'System.Description': '<div>Hello &amp; world</div>', 'System.AreaPath': 'Dev Team\\Finance',
+    }, relations: [{ rel: 'ArtifactLink', url: 'vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F12' }] }] }
+    writes.push({ path, body })
+    return { pullRequestId: 15 }
+  }
+  const client = azure(azureRepo, settings, mock)
+  const result = await client.sync(azureRepo, settings)
+  const [item] = result.prs
+  assert.equal(item.kind, 'mine')
+  assert.equal(item.source, 'feat/action')
+  assert.equal(item.head, sha)
+  assert.equal(await client.checkHead(item), sha)
+  assert.deepEqual(item.approvals, ['Taylor'])
+  assert.equal(buildStatus(item.checks), 'failed')
+  assert.equal(item.checks.length, 2)
+  assert.equal(item.comments.length, 2)
+  assert.equal(item.comments[0].location, '/app.ts:45')
+  assert.equal(item.comments[1].incoming, false)
+  const [task] = result.tasks
+  assert.equal(task.area, 'org/Dev Team/Finance')
+  assert.equal(task.linkedRepo, 'repo-guid')
+  assert.equal(task.linkedNumber, 12)
+  assert.equal(task.description, 'Hello & world')
+  assert.equal(writes.length, 0)
+  await client.reply(item, item.comments[0], 'new reply')
+  await client.review(item, 'review')
+  assert.equal((await client.createPr(task, 'feat/dates', 'main', 'description')).number, 15)
+  assert.match(writes[0].path, /threads\/6\/comments/)
+  assert.match(writes[1].path, /threads\?/)
+  assert.deepEqual((writes[2].body as { workItemRefs: unknown }).workItemRefs, [{ id: '1234' }])
+})
+
+test('identity selection never shares credential aliases implicitly across providers', () => {
+  const config = { ...settings, githubIdentity: 'REVIEWFLOW_DESIGN_TOKEN', azureIdentity: 'REVIEWFLOW_TEAM_PAT' }
+  assert.equal(identity(githubRepo, config), config.githubIdentity)
+  assert.equal(identity(azureRepo, config), config.azureIdentity)
+  assert.equal(identity({ ...azureRepo, identity: 'REVIEWFLOW_FINANCE_PAT' }, config), 'REVIEWFLOW_FINANCE_PAT')
+  assert.equal(validIdentity('github', 'REVIEWFLOW_ADO_PAT'), false)
+  assert.equal(validIdentity('azure', 'REVIEWFLOW_DEV_TOKEN'), false)
+  assert.equal(validIdentity('github', 'gh'), true)
+  assert.equal(validIdentity('azure', 'az'), true)
+  assert.equal(validIdentity('azure', 'gh'), false)
+})
+
+test('a GitHub approval on an old commit never marks the newly pushed one as approved', async () => {
+  const provider = github(githubRepo, { ...settings, pullIssues: false }, async () => graph([{
+    ...ghPull, author: { login: 'someoneelse' }, reviews: { nodes: [{ id: 'my-review', author: githubUser, state: 'APPROVED', body: '', commit: { oid: 'a'.repeat(40) } }] },
+  }]))
+  const [pr] = (await provider.sync(githubRepo, settings)).prs
+  assert.equal(pr.myApproval, 'previous')
+})

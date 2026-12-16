@@ -1,0 +1,146 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { Store } from '../server/store'
+import { assign, reconcile } from '../server/reconcile'
+import { initialize } from '../server/providers/api'
+import { allowedBranch, once } from '../server/publish'
+import { directory, feed, project, review, testStore } from './support'
+
+test('PR eligibility, metadata updates, redelivery and supersession by a new SHA', context => {
+  const store = testStore(context)
+  const repo = project()
+  const pr = review(repo)
+  const sync = (details = {}) => reconcile(store, [feed(repo, [{ ...pr, ...details }])])
+  sync({ draft: true })
+  assert.equal(store.rows('run').length, 0)
+  store.put('config', { ...store.settings, authors: ['Other'] })
+  sync()
+  assert.match(store.get('item', pr.id)!.note, /范围/)
+  store.put('config', { ...store.settings, authors: ['taylor'] })
+  sync()
+  sync({ title: 'New title', updated: 500 })
+  sync({ base: 'a1'.repeat(20) })
+  assert.equal(store.rows('run').length, 1)
+  sync({ head: 'c'.repeat(40) })
+  assert.deepEqual(store.rows('run').map(job => job.state), ['superseded', 'queued'])
+  reconcile(store, [feed(repo)])
+  assert.equal(store.get('item', pr.id)?.closed, true)
+  assert.equal(store.rows('run')[1].state, 'superseded')
+})
+
+test('own PR never self-reviews and validates only incoming active comments', context => {
+  const store = testStore(context)
+  const repo = project()
+  const comment = { id: '42', thread: 'root', author: 'Taylor', location: 'file.ts:2', body: 'explain this', incoming: true, resolved: false, updated: 1 }
+  const pr = review(repo, { kind: 'mine', comments: [{ ...comment, incoming: false }, { ...comment, id: '43', resolved: true }] })
+  reconcile(store, [feed(repo, [pr])])
+  assert.equal(store.rows('run').length, 0)
+  pr.comments = [comment]
+  reconcile(store, [feed(repo, [pr])])
+  reconcile(store, [feed(repo, [pr])])
+  assert.deepEqual(store.rows('run').map(job => job.kind), ['validate'])
+  const current = store.get('item', pr.id)!
+  store.put('item', { ...current, state: 'done', comments: [{ ...comment, decision: 'reply', reason: 'Already covered' }] })
+  reconcile(store, [feed(repo, [{ ...pr, head: 'c'.repeat(40) }])])
+  assert.equal(store.rows('run').length, 1)
+  reconcile(store, [feed(repo, [{ ...pr, comments: [{ ...comment, body: 'new question', updated: 3 }] }])])
+  assert.equal(store.rows('run').length, 2)
+})
+
+test('auto repair does not infinitely republish changes after a repeated CI failure', context => {
+  const store = testStore(context)
+  const repo = project({ mode: 'publish', test: 'node' })
+  const pr = review(repo, { kind: 'mine', checks: [{ name: 'tests', status: 'failed' }] })
+  store.put('item', { ...pr, state: 'done', fixToken: pr.head })
+  reconcile(store, [feed(repo, [pr])])
+  reconcile(store, [feed(repo, [pr])])
+  assert.equal(store.rows('run').length, 0)
+  assert.equal(store.get('item', pr.id)?.state, 'waiting')
+  assert.equal(store.messages(pr.session).length, 1)
+  reconcile(store, [feed(repo, [{ ...pr, head: 'e'.repeat(40) }])])
+  assert.equal(store.queued()?.kind, 'edit')
+})
+
+test('ADO route must be unambiguous; remembering an area routes later work without rebinding active work', context => {
+  const store = testStore(context)
+  const source = project({ id: 'ado', platform: 'azure', slug: 'org/team/app', remoteId: 'ado-id' })
+  const repo = project({ mode: 'edit' })
+  const task = { ...initialize('ado:42', source, 'task', 42), project: '', area: 'org/team/UI' }
+  reconcile(store, [feed(source, [], [task]), feed(repo)])
+  assert.equal(store.get('item', task.id)?.state, 'waiting')
+  assert.equal(store.rows('run').length, 0)
+  assert.throws(() => assign(store, task.id, source.id, false), /本地修改/)
+  assign(store, task.id, repo.id, true)
+  assert.equal(store.settings.routes['org/team/UI'], repo.id)
+  assert.throws(() => assign(store, task.id, repo.id, true), /不再等待/)
+  const another = { ...task, id: 'ado:43', session: 'ado:43', number: 43 }
+  reconcile(store, [feed(source, [], [task, another])])
+  assert.equal(store.get('item', another.id)?.project, repo.id)
+  assert.equal(store.rows('run').length, 2)
+  store.put('config', { ...store.settings, routes: { [task.area]: source.id } })
+  reconcile(store, [feed(source, [], [task, another])])
+  assert.equal(store.get('item', task.id)?.project, repo.id)
+  assert.equal(store.rows('run').length, 2)
+})
+
+test('existing PR or linked branch wins over Area Path; Issue and PR share a session', context => {
+  const store = testStore(context)
+  const repo = project({ platform: 'azure', slug: 'org/team/app', remoteId: 'xyz', mode: 'edit' })
+  const pr = review(repo, { kind: 'mine' })
+  const task = { ...initialize('ado:5', repo, 'task', 5), project: '', linkedRepo: 'XYZ', linkedNumber: pr.number }
+  const branchTask = { ...initialize('ado:6', repo, 'task', 6), project: '', linkedRepo: 'xyz', linkedBranch: 'feature/6' }
+  reconcile(store, [feed(repo, [pr], [task, branchTask])])
+  assert.equal(store.get('item', task.id)?.session, pr.session)
+  assert.equal(store.get('item', task.id)?.linked, pr.id)
+  assert.equal(store.get('item', branchTask.id)?.matchedBy, '关联分支')
+  assert.deepEqual(store.rows('run').map(job => job.item), [branchTask.id])
+  const gh = project({ id: 'github' })
+  const mine = review(gh, { kind: 'mine' })
+  const issue = { ...initialize('github:issue:3', gh, 'issue', 3), linked: mine.id }
+  reconcile(store, [feed(gh, [mine], [issue])])
+  assert.equal(store.get('item', issue.id)?.session, mine.session)
+  assert.equal(store.get('item', mine.id)?.linked, issue.id)
+})
+
+test('SQLite recovers sessions and stops uncertain interrupted writes instead of replaying them', context => {
+  const home = join(directory(context), 'db')
+  const store = new Store(home)
+  const pr = review(project())
+  store.put('item', pr)
+  store.enqueue(pr, 'review', 'test')
+  const job = store.rows('run')[0]
+  store.put('run', { ...job, state: 'running' })
+  store.message(pr.session, 'user', 'Please confirm empty input')
+  assert.throws(() => store.transaction(() => { store.remove('item', pr.id); throw new Error('abort') }))
+  store.close()
+  const next = new Store(home)
+  next.recover()
+  assert.equal(next.get('item', pr.id)?.state, 'failed')
+  assert.equal(next.get('run', job.id)?.state, 'failed')
+  assert.equal(next.messages(pr.session).length, 2)
+  assert.deepEqual(next.search('empty input'), [pr.session])
+  next.close()
+})
+
+test('writeback idempotency and uncertain-result lock survive repeated calls', async context => {
+  const store = testStore(context)
+  let calls = 0
+  const publish = async () => { calls++; return 'success' }
+  await once(store, 'done', publish)
+  assert.equal(await once(store, 'done', publish), 'success')
+  await assert.rejects(once(store, 'ambiguous', async () => { throw new Error('network interrupted') }))
+  await assert.rejects(once(store, 'ambiguous', publish), /避免重复/)
+  assert.equal(calls, 1)
+})
+
+test('only explicit publish projects with tests and non-protected matching branches can push', () => {
+  const repo = project({ mode: 'publish', test: 'node' })
+  const pr = review(repo, { kind: 'mine' })
+  assert.equal(allowedBranch(repo, pr, pr.source), true)
+  assert.equal(allowedBranch(repo, { ...pr, source: 'main' }, 'main'), false)
+  assert.equal(allowedBranch(repo, { ...pr, fork: true }, pr.source), false)
+  assert.equal(allowedBranch(repo, { ...pr, kind: 'review' }, pr.source), false)
+  assert.equal(allowedBranch({ ...repo, test: 'none' }, pr, pr.source), false)
+  assert.equal(allowedBranch({ ...repo, mode: 'edit' }, pr, pr.source), false)
+})
