@@ -64,7 +64,7 @@ export function sessionTarget(data: Snapshot, item: WorkItem) {
 }
 
 export function linkedTree(data: Snapshot, item: WorkItem) {
-  return data.trees.filter(tree => tree.session === item.session).sort((left, right) => right.created - left.created)[0]
+  return data.trees.filter(tree => tree.session === item.session).sort((left, right) => (right.lastUsed ?? right.created) - (left.lastUsed ?? left.created))[0]
 }
 
 export const active = (data: Snapshot) => data.jobs.filter(job => ['running', 'queued'].includes(job.state))

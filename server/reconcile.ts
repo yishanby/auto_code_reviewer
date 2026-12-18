@@ -1,10 +1,16 @@
-import { buildStatus, canEdit, isWork, label, reviewToken, type Comment, type Project, type Settings, type WorkItem } from '../shared/model'
+import { autoReviews, buildStatus, canEdit, isWork, label, reviewBlocker, reviewToken, type Comment, type Project, type Settings, type WorkItem } from '../shared/model'
 import type { Feed } from './providers/api'
 import { hash, InputError } from './system'
 import { Store } from './store'
 
 export const newComments = (item: WorkItem) => item.comments.filter(comment => comment.incoming && !comment.resolved && !comment.decision)
 export const commentToken = (comments: Comment[]) => hash(JSON.stringify(comments.map(comment => [comment.id, comment.updated, comment.body]).sort()))
+export function discussionToken(item: WorkItem, id: string) {
+  const selected = item.comments.find(comment => comment.id === id && comment.incoming && !comment.resolved)
+  if (!selected) return ''
+  return commentToken(selected.thread ? item.comments.filter(comment => comment.thread === selected.thread) : [selected])
+}
+
 const same = (left?: string, right?: string) => !!left && left.toLowerCase() === right?.toLowerCase()
 
 function mergeComments(item: WorkItem, previous?: WorkItem) {
@@ -24,13 +30,9 @@ function cancelPending(store: Store, id: string, reason: string) {
 }
 
 export function skipReason(pr: WorkItem, settings: Settings) {
-  if (pr.draft) return '草稿，转为可评审后再处理'
-  if (!pr.head || !pr.base) return '等待平台提供分支提交信息'
-  if (pr.platform === 'local' && !pr.files) return '没有可评审的代码变更'
-  if (pr.kind === 'review') {
-    if (!settings.autoReview) return '已关闭自动评审'
-    if (pr.platform !== 'local' && settings.authors.length && !settings.authors.some(author => same(author, pr.author) || same(author, pr.authorId))) return '创建人不在自动评审范围'
-  }
+  const blocker = reviewBlocker(pr)
+  if (blocker) return blocker
+  if (pr.kind === 'review' && !autoReviews(pr, settings)) return pr.platform === 'local' ? '未开启本地自动评审' : '该仓库未开启此作者的自动评审'
   return ''
 }
 
@@ -58,24 +60,30 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
     }
   }
   const settings = store.settings
-  const reason = skipReason(item, settings)
+  const trial = !previous && project.sample && item.platform === 'local' && item.kind === 'review'
+  const blocker = reviewBlocker(item)
+  const reason = trial ? blocker : skipReason(item, settings)
+  const reviewed = item.reviewed === reviewToken(item) && Array.isArray(item.findings)
+  if (item.state === 'ignored' && !blocker && (reviewed || !reason)) {
+    item.state = reviewed ? 'done' : 'idle'
+    item.note = reviewed && item.lastJob ? store.get('run', item.lastJob)?.stage || '' : ''
+  }
   if (reason && item.state !== 'running') {
-    for (const queued of store.rows('run')) {
-      if (queued.item === item.id && queued.state === 'queued' && queued.automatic) {
-        store.put('run', { ...queued, state: 'superseded', finished: Date.now(), stage: reason })
-      }
+    const queued = item.state === 'queued' && item.lastJob ? store.get('run', item.lastJob) : undefined
+    if (queued?.automatic && queued.state === 'queued') {
+      store.put('run', { ...queued, state: 'superseded', finished: Date.now(), stage: reason })
+      item.state = 'idle'
     }
-    item.state = 'ignored'
-    item.note = reason
-  } else if (!reason && item.state === 'ignored') {
-    item.state = item.reviewed === reviewToken(item) ? 'done' : 'idle'
-    item.note = ''
+    if (blocker || item.state === 'idle' || item.state === 'ignored') {
+      item.state = 'ignored'
+      item.note = reason
+    }
   }
   store.put('item', item)
   if (!previous || changed || (!previous.draft && item.draft)) store.message(item.session, 'event', `${label(item)} · ${reason || (previous ? '更新代码' : '同步到工作台')}`, item.head)
   if (reason || item.state === 'waiting' || item.state === 'running') return
   if (item.kind === 'review') {
-    if (item.reviewed !== reviewToken(item)) store.enqueue(item, 'review', reviewToken(item))
+    if (!reviewed && item.state !== 'queued') store.enqueue(item, 'review', reviewToken(item), '', !trial)
     return
   }
   const incoming = newComments(item)

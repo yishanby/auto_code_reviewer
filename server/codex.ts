@@ -30,7 +30,7 @@ export type Assistant = (request: AssistantRequest) => Promise<AssistantOutput>
 
 const taskPrompt: Record<JobKind, string> = {
   review: '只读评审给定的变更，聚焦由变更引入的功能、边界条件、数据正确性或性能回退。仅报告有证据、作者可以修复的问题，包含准确的相对路径、变更行和触发条件。没有问题就返回空 findings。不要生成假问题。',
-  validate: '逐条验证传入的待处理评论，对每个 id 恰好给出一个 decision。合理且可实施为 fix，不适用为 reply，产品意图不明确为 ask，纯致谢或已修复为 ignore。说明代码证据并起草简短、礼貌的回复。不要声称已提交。不要改代码。',
+  validate: '结合当前提交的实际代码、测试、同一评论串中的答复和原始实现意图，逐条验证 unresolved 中的待处理评论，每个 id 恰好给出一个 decision。历史仅作背景，以当前代码为准。合理且可实施为 fix，不适用为 reply，产品意图不明确为 ask，纯致谢或已修复为 ignore。说明文件和代码证据并起草简短、礼貌的回复。不要声称已提交。不要改代码。',
   implement: '按照任务描述和验收条件实施最小代码变更并补充相应测试，不进行仓库外操作。若关键要求有歧义，先向用户提出一个具体问题再动手。',
   edit: '根据已确认的要求或验证通过的评审建议修改当前工作树里的代码和对应测试。保留其他改动。不要自行扩展任务。',
   answer: '结合原问题和用户的明确答复继续处理同一工作项。如果允许写入，落实确认的变更及相应测试；否则只读说明，不改文件。',
@@ -39,11 +39,15 @@ const taskPrompt: Record<JobKind, string> = {
 
 export function promptFor(request: AssistantRequest) {
   const { item, kind, comments, instruction, history, patch, writable } = request
+  const threads = new Set(comments.map(comment => comment.thread).filter(Boolean))
+  const pending = new Set(comments.map(comment => comment.id))
+  const related = item.comments.filter(comment => threads.has(comment.thread) && !pending.has(comment.id)).slice(-32)
   const info = {
     number: item.number, title: item.title, description: item.description.slice(0, 18000),
     workingSnapshot: item.platform === 'local' && item.source === 'WORKTREE' ? '当前工作树为 HEAD 只读快照，未提交的变更仅体现在 diff 中，请以 diff 为准。' : undefined,
     base: item.base, head: item.head, branch: item.source, target: item.target,
-    unresolved: comments.map(({ id, author, body, location }) => ({ id, author, body: body.slice(0, 3500), location })),
+    unresolved: comments.map(({ id, thread, author, body, location, updated }) => ({ id, thread, author, body: body.slice(0, 3500), location, updated })),
+    threadContext: related.map(({ thread, author, body, updated, resolved }) => ({ thread, author, body: body.slice(0, 1000), updated, resolved })),
     lastQuestion: item.question, checks: item.checks.map(check => ({ name: check.name, status: check.status })),
     recentConversation: history.slice(-12).map(message => ({ role: message.role, text: message.text.slice(0, 2000) })),
     diff: patch.slice(0, 90000), diffTruncated: patch.length > 90000,

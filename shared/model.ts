@@ -7,17 +7,34 @@ export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'superseded' |
 export type State = 'idle' | 'queued' | 'running' | 'waiting' | 'done' | 'draft' | 'ignored' | 'failed' | 'linked' | 'local' | 'closed'
 export type Build = 'passed' | 'failed' | 'running' | 'none'
 
+export interface ReviewRule {
+  project: string
+  author: string
+  enabled: boolean
+}
+
+export type ReviewRuleAction = 'enable' | 'disable' | 'delete'
+
+export function updateReviewRules(rules: ReviewRule[], project: string, author: string, action: ReviewRuleAction) {
+  const index = rules.findIndex(rule => rule.project === project && rule.author === author)
+  if (index < 0) return action === 'enable' ? [...rules, { project, author, enabled: true }] : rules
+  if (action === 'delete') return rules.filter((_, position) => position !== index)
+  const enabled = action === 'enable'
+  if (rules[index].enabled === enabled) return rules
+  return rules.map((rule, position) => position === index ? { ...rule, enabled } : rule)
+}
+
 export interface Settings {
   root: string
   interval: number
-  autoReview: boolean
+  reviewRules: ReviewRule[]
+  autoReviewLocal: boolean
   autoValidate: boolean
   autoFix: boolean
   autoReply: boolean
   pullTasks: boolean
   pullIssues: boolean
   autoImplement: boolean
-  authors: string[]
   routes: Record<string, string>
   githubIdentity: string
   azureIdentity: string
@@ -88,6 +105,7 @@ export interface WorkItem {
   url?: string
   author: string
   authorId?: string
+  authorAccount?: string
   updated: number
   source: string
   target: string
@@ -135,6 +153,25 @@ export interface Message {
   ref?: string
 }
 
+export interface LocalConversation {
+  thread: string
+  name: string
+  cwd: string
+  updated: number
+  branch: string
+  busy: boolean
+}
+
+export interface ConversationLink {
+  id: string
+  item: string
+  project: string
+  thread: string
+  name: string
+  cwd: string
+  branch: string
+}
+
 export interface TaskRun {
   id: string
   kind: JobKind
@@ -150,6 +187,7 @@ export interface TaskRun {
   error?: string
   thread?: string
   automatic?: boolean
+  focusComment?: { id: string; version: string }
 }
 
 export interface Checkout {
@@ -164,6 +202,7 @@ export interface Checkout {
   branch: string
   readOnly: boolean
   created: number
+  lastUsed?: number
   changed: boolean
   pushed?: string
   blocked?: string
@@ -189,6 +228,7 @@ export interface Snapshot {
   jobs: TaskRun[]
   messages: Message[]
   trees: Checkout[]
+  conversations: ConversationLink[]
   diagnostics: Diagnostics
 }
 
@@ -208,6 +248,44 @@ export function buildStatus(checks: Check[]): Build {
 
 export function reviewToken(item: WorkItem) {
   return item.reviewToken ?? `${item.head}:${item.target}`
+}
+
+export function reviewAuthorKey(item: WorkItem) {
+  if (item.kind !== 'review' || item.platform === 'local') return ''
+  const account = (item.authorId || (item.platform === 'github' ? item.author : '')).trim().toLowerCase()
+  return account && account !== 'unknown' ? `${item.platform}:${account}` : ''
+}
+
+export function autoReviews(item: WorkItem, settings: Settings) {
+  if (item.kind !== 'review') return false
+  if (item.platform === 'local') return settings.autoReviewLocal
+  const author = reviewAuthorKey(item)
+  return !!author && settings.reviewRules.some(rule => rule.enabled && rule.project === item.project && rule.author === author)
+}
+
+export function reviewBlocker(item: WorkItem) {
+  if (item.closed) return '工作项已关闭'
+  if (item.draft) return '草稿，转为可评审后再处理'
+  if (!item.head || !item.base) return '等待平台提供分支提交信息'
+  if (item.platform === 'local' && !item.files) return '没有可评审的代码变更'
+  return ''
+}
+
+export const reviewBatchLimit = 100
+
+export function manualReviewReason(item: WorkItem, project?: Project) {
+  if (item.kind !== 'review' || !project?.enabled || project.id !== item.project) return '请选择已启用仓库中的他人 PR 或本地变更。'
+  if (['running', 'queued', 'waiting'].includes(item.state)) return '当前版本正在处理或等待你回答。'
+  return reviewBlocker(item)
+}
+
+export function reviewRequest(item: WorkItem) {
+  return { item: item.id, token: reviewToken(item), previous: item.lastJob || '' }
+}
+
+export interface ReviewBatchResult {
+  queued: number
+  skipped: { item: string; reason: string }[]
 }
 
 export function currentReview(item: WorkItem) {

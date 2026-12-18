@@ -180,7 +180,7 @@ export function demoWorkspace(now: number): Workspace {
     }),
     makePr(consoleWeb, 1289, 'feat: 新增工作区级别的权限控制', 'alex', ago(5), {
       branch: 'feat/workspace-roles', added: 248, removed: 62, files: 24, requested: ['you'],
-      review: { ...newReview('running', now, '新建 PR 命中自动评审规则'), duration: 480000, elapsed: 307000 },
+      review: { ...newReview('running', now, '已手动选择此 PR 进行评审'), duration: 480000, elapsed: 307000 },
     }),
     makePr(gateway, 845, 'fix: 处理请求超时后的重试逻辑', 'olivia', ago(17), {
       branch: 'fix/retry-timeout', added: 75, removed: 17, files: 7, build: 'failed',
@@ -222,7 +222,7 @@ export function demoWorkspace(now: number): Workspace {
   const tasks = demoTasks(now).slice(0, 7)
   return initializeLocal({
     prs, tasks, chats: {},
-    rules: { sources: { GitHub: true, 'Azure DevOps': true }, authors: [], autoReview: true, autoValidate: true, autoFix: true, autoReply: true, pullTasks: true, pullIssues: true, implement: true, routes: { ...routes } },
+    rules: { sources: { GitHub: true, 'Azure DevOps': true }, reviewRules: [], autoValidate: true, autoFix: true, autoReply: true, pullTasks: true, pullIssues: true, implement: true, routes: { ...routes } },
     connections: {
       repos: [consoleWeb, identity, design, gateway, infra],
       identities: [
@@ -253,6 +253,7 @@ export function demoWorkspace(now: number): Workspace {
 
 export function restoreWorkspace(saved: Workspace, now: number) {
   let state = initializeLocal(saved)
+  if (!state.rules.reviewRules) state = { ...state, rules: { ...state.rules, reviewRules: [] } }
   if (state.rules.routes) return state
   const seed = demoTasks(now)
   const incoming = seed.slice(4, 7).filter(task => !state.tasks.some(existing => existing.id === task.id))

@@ -1,4 +1,5 @@
 import type { LocalWorkspace } from './local'
+import type { ReviewRule } from '../shared/model'
 
 export type Provider = 'GitHub' | 'Azure DevOps'
 export type Build = 'passed' | 'failed' | 'running' | 'none'
@@ -39,6 +40,7 @@ export interface Thread {
 }
 
 export interface Review {
+  automatic?: boolean
   phase: Phase
   elapsed: number
   duration: number
@@ -122,8 +124,7 @@ export interface Message {
 
 export interface Rules {
   sources: Record<Provider, boolean>
-  autoReview: boolean
-  authors: Person[]
+  reviewRules: ReviewRule[]
   autoValidate: boolean
   autoFix: boolean
   autoReply: boolean
@@ -310,11 +311,10 @@ export function newReview(phase: Phase, now: number, reason: string): Review {
 
 export function reviewDecision(pr: PullRequest, rules: Rules, now: number): Review {
   if (pr.draft) return newReview('skipped', now, '草稿 PR，转为可评审后再检查')
-  if (!rules.autoReview) return newReview('skipped', now, '自动评审已关闭')
-  if (rules.authors.length && !rules.authors.includes(pr.author)) {
-    return newReview('skipped', now, '创建人不在自动评审名单中')
+  if (mine(pr) || !rules.reviewRules.some(rule => rule.enabled && rule.project === repoKey(pr) && rule.author === pr.author)) {
+    return newReview('skipped', now, '该仓库未开启此作者的自动评审')
   }
-  return newReview('running', now, '检测到新的代码变更，符合自动评审规则')
+  return { ...newReview('running', now, '检测到新的代码变更，符合自动评审规则'), automatic: true }
 }
 
 export function autoAction(thread: Thread, rules: Rules, access?: Access) {

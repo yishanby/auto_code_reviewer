@@ -177,7 +177,7 @@ export default function LiveApp() {
       {overlay?.kind === 'task' && <TaskDialog />}
       {overlay?.kind === 'trees' && <TreePanel />}
       {(overlay?.kind === 'activity' || overlay?.kind === 'history') && <HistoryPanel activity={overlay.kind === 'activity'} />}
-      {notice && createPortal(<div className={`toast live-toast ${notice.error ? 'warn' : ''}`} role="status">{notice.error ? <CircleAlert size={16} /> : <Check size={16} />}<span>{notice.text}</span><button aria-label="关闭提示" onClick={() => setNotice(undefined)}><X size={15} /></button></div>, document.querySelector('dialog[open]') ?? document.body)}
+      {notice && createPortal(<div className={`toast live-toast ${notice.error ? 'warn' : ''}`} role="status">{notice.error ? <CircleAlert size={16} /> : <Check size={16} />}<span>{notice.text}</span><button aria-label="关闭提示" onClick={() => setNotice(undefined)}><X size={15} /></button></div>, [...document.querySelectorAll('dialog[open]')].at(-1) ?? document.body)}
     </div>
   </LiveContext.Provider>
 }

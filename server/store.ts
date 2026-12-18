@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
-import type { Checkout, Diagnostics, JobKind, Message, Project, Settings, Snapshot, TaskRun, WorkItem } from '../shared/model'
+import type { Checkout, ConversationLink, Diagnostics, JobKind, Message, Project, Settings, Snapshot, TaskRun, WorkItem } from '../shared/model'
 import { clean, defaultRoot, hash, privateDirectory } from './system'
 
 interface Tables {
@@ -8,15 +8,16 @@ interface Tables {
   item: WorkItem
   run: TaskRun
   tree: Checkout
-  session: { id: string; thread: string; project: string; writable: boolean }
+  session: { id: string; thread: string; project: string; writable: boolean; alternate?: string }
+  conversation: ConversationLink
   publication: { id: string; state: 'sending' | 'sent'; result?: string }
-  config: Settings
+  config: Settings & { autoReview?: boolean; authors?: string[] }
 }
 
 export function defaults(): Settings {
   return {
-    root: defaultRoot, interval: 180, autoReview: true, autoValidate: true, autoFix: true, autoReply: true,
-    pullIssues: true, pullTasks: true, autoImplement: true, authors: [], routes: {},
+    root: defaultRoot, interval: 180, reviewRules: [], autoReviewLocal: false, autoValidate: true, autoFix: true, autoReply: true,
+    pullIssues: true, pullTasks: true, autoImplement: true, routes: {},
     githubIdentity: process.env.REVIEWFLOW_GITHUB_TOKEN ? 'REVIEWFLOW_GITHUB_TOKEN' : 'gh',
     azureIdentity: process.env.REVIEWFLOW_ADO_PAT ? 'REVIEWFLOW_ADO_PAT' : process.env.AZURE_DEVOPS_EXT_PAT ? 'AZURE_DEVOPS_EXT_PAT' : 'az',
   }
@@ -37,7 +38,12 @@ export class Store {
   }
 
   get settings(): Settings {
-    return { ...defaults(), ...this.get('config', 'default') }
+    const saved = this.get('config', 'default')
+    if (saved) {
+      delete saved.autoReview
+      delete saved.authors
+    }
+    return { ...defaults(), ...saved }
   }
 
   transaction<Result>(operation: () => Result): Result {
@@ -94,11 +100,11 @@ export class Store {
     return row ? JSON.parse(String(row.data)) : undefined
   }
 
-  enqueue(item: WorkItem, kind: JobKind, key: string, input = '', automatic = true) {
+  enqueue(item: WorkItem, kind: JobKind, key: string, input = '', automatic = true, focusComment?: TaskRun['focusComment']) {
     const id = hash([item.id, kind, key].join('\0')).slice(0, 32)
     const previous = this.get('run', id)
     if (previous && previous.state !== 'superseded') return false
-    const run: TaskRun = { id, kind, item: item.id, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic }
+    const run: TaskRun = { id, kind, item: item.id, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic, focusComment }
     this.put('run', run)
     const current = this.get('item', item.id) ?? item
     if (current.state !== 'running') this.put('item', { ...current, lastJob: id, state: 'queued', note: run.stage, question: undefined, choices: undefined })
@@ -109,6 +115,16 @@ export class Store {
     if (from === to) return
     this.db.prepare('UPDATE messages SET session=? WHERE session=?').run(to, from)
     this.version++
+  }
+
+  threadFor(id: string, project: string, writable: boolean) {
+    const session = this.get('session', id)
+    if (session?.project !== project) return undefined
+    return session.writable === writable ? session.thread : session.alternate
+  }
+
+  rememberThread(id: string, project: string, writable: boolean, thread: string) {
+    this.put('session', { id, project, writable, thread, alternate: this.threadFor(id, project, !writable) })
   }
 
   recover() {
@@ -129,7 +145,7 @@ export class Store {
     return {
       version: this.version, settings: this.settings, projects: this.rows('project'), items: this.rows('item'),
       jobs: jobs.filter((job, index) => index < 120 || ['running', 'queued'].includes(job.state)),
-      messages: this.messages(undefined, 300), trees: this.rows('tree'), diagnostics,
+      messages: this.messages(undefined, 300), trees: this.rows('tree'), conversations: this.rows('conversation'), diagnostics,
     }
   }
 

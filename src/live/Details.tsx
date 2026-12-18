@@ -1,15 +1,78 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, History, LockKeyhole, MessageSquare, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { buildStatus, canComment, canEdit, isWork, label, modeName, type DiffPreview, type Message, type WorkItem } from '../../shared/model'
+import { createPortal } from 'react-dom'
+import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, Search, Sparkles, UserRoundCheck } from 'lucide-react'
+import { buildStatus, canComment, canEdit, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
 import { errorMessage, findProject, jobFor, linkedTree, request, sessionTarget, useLive, type Tab } from './client'
 import { AccessNote, Choices, Initials, JobControls, OriginalLink, Pill, SourceIcon } from './Common'
 import { ManualVote } from './Approval'
+import { AuthorReview } from './ReviewAuthors'
 
 function MessageTime({ message }: { message: Message }) {
   const { time } = useLive()
   return <time title={new Date(message.time).toLocaleString()}>{timeAgo(message.time, time)}{message.ref && <code>{message.ref.slice(0, 8)}</code>}</time>
+}
+
+function LinkConversation({ item, link, close }: { item: WorkItem; link?: ConversationLink; close: () => void }) {
+  const { data, busy, post, time } = useLive()
+  const [manual, setManual] = useState('')
+  const [lookup, setLookup] = useState('')
+  const [matches, setMatches] = useState<LocalConversation[]>()
+  const [choice, setChoice] = useState('')
+  const [failure, setFailure] = useState('')
+  const active = data.jobs.some(job => job.session === item.session && ['queued', 'running'].includes(job.state))
+  const selected = matches?.find(candidate => candidate.thread === choice)
+  useEffect(() => {
+    let live = true
+    setMatches(undefined); setChoice(''); setFailure('')
+    const query = new URLSearchParams({ item: item.id })
+    if (lookup) query.set('thread', lookup)
+    request<LocalConversation[]>(`conversations?${query}`).then(found => {
+      if (!live) return
+      setMatches(found)
+      if (found.length === 1 && !found[0].busy) setChoice(found[0].thread)
+    }).catch(error => { if (live) setFailure(errorMessage(error)) })
+    return () => { live = false }
+  }, [item.id, item.head, lookup])
+  async function bind(thread: string | null) {
+    if (await post('conversations/link', { item: item.id, head: item.head, thread }, thread ? '已关联开发会话，后续验证优先复用原工作树' : '已解除关联，原会话与工作树保留')) close()
+  }
+  return <Dialog title={<><Link2 size={18} />关联本机 Codex 会话</>} close={close} className="conversation-dialog">
+    <div className="form-body">
+      <p>{findProject(data, item)?.slug} · {item.source} · {item.head.slice(0, 10)}</p>
+      {link && <div className="linked-context"><strong>当前关联 · {link.name}</strong><FilePath path={link.cwd} /><small>{link.thread}</small></div>}
+      {!matches && !failure && <p className="info-strip"><LoaderCircle size={15} className="spin" />正在查找本机开发会话…</p>}
+      {failure && <p className="error" role="alert">{failure}</p>}
+      {matches && (matches.length ? <label>匹配的会话<Select label="匹配的会话" value={choice} onChange={setChoice} options={[
+        { value: '', label: '选择开发会话…' }, ...matches.map(entry => ({ value: entry.thread, disabled: entry.busy,
+          label: `${entry.name} · ${timeAgo(entry.updated, time)}${entry.busy ? '（使用中）' : ''}` })),
+      ]} /></label> : <p>{lookup ? '未找到该仓库可关联的本机会话。' : '未找到同仓库、同分支的会话。可以按会话 ID 查找，或继续使用独立会话。'}</p>)}
+      {selected && <div className="linked-context"><FilePath path={selected.cwd} /><small>{selected.branch && `${selected.branch} · `}{selected.thread}</small></div>}
+      <form className="find-thread" onSubmit={event => { event.preventDefault(); setLookup(manual.trim()) }}>
+        <input aria-label="Codex 会话 ID" placeholder="或输入本机 Codex 会话 ID" value={manual} onChange={event => setManual(event.target.value)} />
+        <button className="btn small" type="submit">{manual.trim() ? '查找' : '按分支匹配'}</button>
+      </form>
+      <p className="form-note"><LockKeyhole size={15} />关联后，验证评论和只读问答会续接原会话，内容会追加到该会话。请勿同时使用。仅当工作树干净且分支、提交都匹配时才复用；修复仍在独立工作树进行。</p>
+      {active && <p role="status">此 PR 正在处理，结束后可更换关联。</p>}
+    </div>
+    <div className="form-actions">
+      {link && <button className="quiet" disabled={busy || active} onClick={() => bind(null)}>解除关联</button>}
+      <button className="btn" onClick={close}>取消</button>
+      <button className="btn primary" disabled={busy || active || !selected || choice === link?.thread} onClick={() => bind(choice)}>确认关联</button>
+    </div>
+  </Dialog>
+}
+
+function ConversationButton({ item }: { item: WorkItem }) {
+  const { data } = useLive()
+  const [show, setShow] = useState(false)
+  const link = data.conversations?.find(entry => entry.item === item.id)
+  if (item.kind !== 'mine' || item.platform === 'local' || item.closed || item.fork || !findProject(data, item)?.enabled) return null
+  return <>
+    <button className="link conversation-link" title={link ? `${link.name} · ${link.cwd}` : '查找同仓库的原开发会话和工作树'} onClick={() => setShow(true)}><Link2 size={14} />{link ? '已关联开发会话' : '关联 Codex 会话'}</button>
+    {show && createPortal(<LinkConversation item={item} link={link} close={() => setShow(false)} />, document.body)}
+  </>
 }
 
 function Chat({ item }: { item: WorkItem }) {
@@ -17,6 +80,7 @@ function Chat({ item }: { item: WorkItem }) {
   const current = sessionTarget(data, item)
   const project = findProject(data, current)
   const tree = linkedTree(data, current)
+  const original = data.conversations?.find(entry => entry.item === current.id)
   const [messages, setMessages] = useState<Message[]>([])
   const [failure, setFailure] = useState('')
   const [intent, setIntent] = useState('ask')
@@ -42,11 +106,12 @@ function Chat({ item }: { item: WorkItem }) {
   }
   return <>
     <div className="session-context">
-      <details><summary><FolderGit2 size={15} /><strong>{project?.slug || '待关联仓库'}</strong><span>{tree ? tree.readOnly ? '只读快照' : '独立 WT' : ''}</span><ChevronDown size={14} /></summary>
+      <details><summary><FolderGit2 size={15} /><strong>{project?.slug || '待关联仓库'}</strong><span>{original ? '原开发会话' : tree ? tree.readOnly ? '只读快照' : '独立 WT' : ''}</span><ChevronDown size={14} /></summary>
         <div className="session-paths">
-          {project && <><small>本地源码</small><FilePath path={tree?.source || project.path || '按需准备托管副本'} /></>}
-          {tree && <><small>Worktree · {tree.sha.slice(0, 10)}</small><FilePath path={tree.path} /></>}
-          {jobFor(data, current)?.thread && <small>Codex 线程 · {jobFor(data, current)?.thread}</small>}
+          {original && <><small>原开发会话 · {original.name} · {original.thread}</small><FilePath path={original.cwd} /></>}
+          {project && !original && <><small>本地源码</small><FilePath path={tree?.source || project.path || '按需准备托管副本'} /></>}
+          {tree && <><small>托管 Worktree · {tree.sha.slice(0, 10)}</small><FilePath path={tree.path} /></>}
+          {jobFor(data, current)?.thread && <small>最近运行的 Codex 线程 · {jobFor(data, current)?.thread}</small>}
         </div>
       </details>
       <button className="quiet" onClick={() => show({ kind: 'history' })}><History size={15} />会话历史</button>
@@ -121,6 +186,7 @@ function Summary({ item }: { item: WorkItem }) {
   const tree = linkedTree(data, item)
   const linked = data.items.find(entry => entry.id === item.linked)
   return <div className="live-report">
+    {item.kind === 'review' && <AuthorReview item={item} detail />}
     <JobControls item={item} />
     <ManualVote item={item} />
     <div className="detail-binding">
@@ -144,7 +210,14 @@ function Summary({ item }: { item: WorkItem }) {
 }
 
 function Comments({ item }: { item: WorkItem }) {
-  const { time } = useLive()
+  const { time, data, post, open, busy } = useLive()
+  const canCheck = item.kind === 'mine' && !item.closed && findProject(data, item)?.enabled
+  const blocked = !!item.question || ['running', 'queued'].includes(item.state)
+  async function recheck(comment: string, updated: number) {
+    if (blocked) { open(item, 'chat'); return }
+    const input = { item: item.id, head: item.head, comment, updated, nonce: crypto.randomUUID() }
+    if (await post('comments/recheck', input, '只读复核，不修改代码或回复平台')) open(item, 'chat')
+  }
   if (!item.comments.length) return <Empty title="还没有评论" />
   return <div>{[...item.comments].sort((left, right) => right.updated - left.updated).map(comment => <article className="comment-card" key={comment.id}>
     <div className="thread-author"><Initials name={comment.author} /><strong>{comment.author}</strong><time>{timeAgo(comment.updated, time)}</time>
@@ -155,6 +228,7 @@ function Comments({ item }: { item: WorkItem }) {
       <p>{comment.reason}</p>
       {!!comment.reply && comment.decision === 'reply' && <p>{comment.published ? '回复' : '建议回复'}：{comment.reply}</p>}
     </div>}
+    {canCheck && comment.incoming && !comment.resolved && <button className="link recheck-comment" title={blocked ? '打开当前处理进度' : '在 Codex 对话中复核，不修改代码或发布回复'} disabled={busy} onClick={() => recheck(comment.id, comment.updated)}><Sparkles size={14} />{blocked ? '查看当前处理' : '只读复核'}</button>}
   </article>)}</div>
 }
 
@@ -191,7 +265,7 @@ export function Details({ item, tab }: { item: WorkItem; tab: Tab }) {
   return <Dialog drawer title={<><SourceIcon platform={item.platform} /><span>{label(item)}</span></>} actions={<OriginalLink item={item} full />} close={() => show(null)} className="details live-detail">
     <div className="detail-head"><div className="title-with-state"><h2>{item.title}</h2><Pill item={item} /></div>
       <div className="detail-meta"><strong title={title}>{title}</strong>{item.source && <span className="branch"><GitBranch size={14} />{item.source}<ArrowRight size={13} />{item.target}</span>}</div>
-      <div className="identity-hint"><LockKeyhole size={13} />{item.kind === 'review' ? canComment(project?.mode) ? '只读评审 · 发布建议' : '只读评审' : project ? modeName[project.mode] : '未分配工作树'}{item.head && ` · ${item.head.slice(0, 10)}`}{item.files != null && ` · ${item.files} 个文件`}</div>
+      <div className="identity-hint"><LockKeyhole size={13} />{item.kind === 'review' ? canComment(project?.mode) ? '只读评审 · 发布建议' : '只读评审' : project ? modeName[project.mode] : '未分配工作树'}{item.head && ` · ${item.head.slice(0, 10)}`}{item.files != null && ` · ${item.files} 个文件`}<ConversationButton item={item} /></div>
     </div>
     <div className="detail-tabs" role="group" aria-label="工作项详情">{panels.map(({ id, name, icon: Icon }) => <button key={id} aria-pressed={tab === id} className={`${tab === id ? 'active' : ''} ${id === 'checks' && buildStatus(item.checks) === 'failed' ? 'failed' : ''}`} onClick={() => open(item, id as Tab)}><Icon size={14} />{name}</button>)}</div>
     <AccessNote item={item} />

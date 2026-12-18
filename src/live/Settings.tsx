@@ -1,14 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderGit2, GitBranch, GitPullRequest, KeyRound,
+  ChevronRight, CircleAlert, ClipboardList, FolderGit2, GitBranch, GitPullRequest, KeyRound,
   LoaderCircle, LockKeyhole, Pencil, Plus, RefreshCw, Save, Settings2, Trash2,
 } from 'lucide-react'
 import { canEdit, checkNames, label, modeName, platformName, type Checkout, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
+import { repositorySlug } from '../../shared/repository'
 import { Dialog, Empty, Select, Toggle } from '../ui'
 import { useLive, request, errorMessage } from './client'
 import { SourceIcon } from './Common'
 import { FilePath } from './Details'
+import { AuthorSettings } from './ReviewAuthors'
 
 function Identity({ platform, value, onChange, inherit = false }: { platform: Platform; value: string; onChange: (value: string) => void; inherit?: boolean }) {
   const { data } = useLive()
@@ -45,29 +47,31 @@ function projectValues(project?: Project): ProjectInput {
   return { platform, slug, path, mode, test, head, base, enabled, identity, user }
 }
 
-function pathFromUrl(platform: Platform, input: string) {
-  if (!input.includes('://')) return input.trim().replace(/\/$/, '')
-  try {
-    const url = new URL(input)
-    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
-    if (url.protocol !== 'https:' || url.username || url.password) return ''
-    if (platform === 'github' && url.hostname === 'github.com' && parts.length >= 2) return parts.slice(0, 2).join('/').replace(/\.git$/, '')
-    if (platform === 'azure' && url.hostname === 'dev.azure.com' && parts[2] === '_git' && parts[3]) return [parts[0], parts[1], parts[3]].join('/')
-  } catch { return '' }
-  return ''
-}
-
 export function ProjectDialog({ project }: { project?: Project }) {
   const { show, post, busy, go, setScope, data } = useLive()
   const [form, setForm] = useState(() => projectValues(project))
   const [confirm, setConfirm] = useState('')
+  const [attempted, setAttempted] = useState(false)
   const update = (patch: Partial<ProjectInput>) => setForm(previous => ({ ...previous, ...patch }))
   const local = form.platform === 'local'
   const working = form.head === 'WORKTREE'
-  const slug = local ? form.slug.trim() || form.path.trim().replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || '' : pathFromUrl(form.platform, form.slug)
+  const slug = local ? form.slug.trim() || form.path.trim().replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || '' : repositorySlug(form.platform, form.slug)
   const needsTrust = form.mode !== 'review' || form.test !== 'none'
-  const submit = async (event: FormEvent) => {
+  const invalid = !local && !slug && (!!form.slug.trim() || attempted)
+  const missingTest = form.mode === 'publish' && form.test === 'none'
+  const unconfirmed = needsTrust && confirm.trim() !== slug
+  const issue = !slug ? local ? '请填写本地 Git 仓库的绝对路径。' : form.platform === 'github' ? '请输入 owner/repo 或 github.com 的 HTTPS 链接。' : '请输入组织/项目/仓库，或 dev.azure.com、组织.visualstudio.com 的 HTTPS 仓库链接。'
+    : missingTest ? '自动发布必须先选择验证方式。' : unconfirmed ? '请在授权框内输入上方显示的完整仓库标识。' : ''
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (issue) {
+      setAttempted(true)
+      const field = !slug ? local ? '[name="path"]' : '[name="slug"]' : missingTest ? 'select[aria-label="验证方式"]' : '[name="confirm"]'
+      const input = event.currentTarget.querySelector<HTMLElement>(field)
+      input?.focus({ preventScroll: true })
+      input?.scrollIntoView({ block: 'center' })
+      return
+    }
     const result = await post<Project>('projects', { ...form, path: form.path.trim(), slug, id: project?.id, confirm }, project ? '项目设置已保存' : '已添加仓库，正在同步')
     if (!result) return
     show(null)
@@ -77,14 +81,16 @@ export function ProjectDialog({ project }: { project?: Project }) {
   return <Dialog title={project ? '编辑仓库' : '添加仓库'} close={() => show(null)} className="project-dialog">
     <form onSubmit={submit}>
       <div className="form-body">
-        {!project ? <div className="platform-select">{(['github', 'azure', 'local'] as const).map(platform => <button key={platform} type="button" aria-pressed={form.platform === platform} onClick={() => { setForm({ ...blank, platform }); setConfirm('') }}><SourceIcon platform={platform} size={16} />{platformName[platform]}</button>)}</div>
+        {!project ? <div className="platform-select">{(['github', 'azure', 'local'] as const).map(platform => <button key={platform} type="button" aria-pressed={form.platform === platform} onClick={() => { if (platform !== form.platform) { setForm({ ...blank, platform }); setConfirm(''); setAttempted(false) } }}><SourceIcon platform={platform} size={16} />{platformName[platform]}</button>)}</div>
           : <div className="project-id"><SourceIcon platform={project.platform} />{project.slug}{!project.enabled && <small>已暂停</small>}</div>}
-        {!local && !project && <label>仓库地址或标识<input autoFocus value={form.slug} placeholder={form.platform === 'github' ? 'owner/repository 或 GitHub 链接' : '组织/项目/仓库 或 Azure DevOps 链接'} onChange={event => update({ slug: event.target.value })} onBlur={() => { if (slug) update({ slug }) }} /></label>}
-        {!local && !project && <p className="first-sync">首次同步将按规则处理该仓库的现有开放 PR 和分配给你的任务。可先在「自动化规则」中限定创建人。</p>}
+        {!local && !project && <label>仓库地址或标识<input autoFocus name="slug" value={form.slug} aria-invalid={invalid} aria-describedby={invalid ? 'project-error' : undefined} placeholder={form.platform === 'github' ? 'owner/repository 或 GitHub 链接' : '组织/项目/仓库 或 Azure DevOps 链接'} onChange={event => { update({ slug: event.target.value }); setConfirm('') }} onBlur={() => { if (slug) update({ slug }) }} /></label>}
+        {invalid && <p id="project-error" className="error" role="alert">{issue}</p>}
+        {!local && !project && <p className="first-sync">同步开放的 PR 和分配给你的任务。此仓库默认不自动评审，可在「我的评审」中按作者添加规则。</p>}
         {!local && <><label>访问凭据<Identity platform={form.platform} value={form.identity} inherit onChange={identity => update({ identity })} /></label>
           {!['gh','az'].includes(selected) && !data.diagnostics.identities.includes(selected) && <p className="error break-any">服务未检测到 {selected}，配置环境变量并重启后才能同步。</p>}
         </>}
-        <label>{local ? 'Git 仓库绝对路径' : '本地源码目录（可选）'}<input autoFocus={local} readOnly={!!project && local} value={form.path} placeholder={local ? 'C:\\OpenSource\\my-project' : '留空时自动准备托管 Git 副本'} onChange={event => update({ path: event.target.value })} /></label>
+        <label>{local ? 'Git 仓库绝对路径' : '本地源码目录（可选）'}<input autoFocus={local} name="path" aria-invalid={local && attempted && !slug} readOnly={!!project && local} value={form.path} placeholder={local ? 'C:\\OpenSource\\my-project' : '留空时自动准备托管 Git 副本'} onChange={event => update({ path: event.target.value })} /></label>
+        {local && attempted && !slug && <p className="error" role="alert">{issue}</p>}
         {local ? <>
           <div className="field-pair"><label>对比分支 / 基准<input disabled={working} value={working ? 'HEAD' : form.base} onChange={event => update({ base: event.target.value })} /></label><label>评审对象<input disabled={working} value={working ? '已跟踪的工作区变更' : form.head} onChange={event => update({ head: event.target.value })} /></label></div>
           <label className="check-field"><input type="checkbox" checked={working} onChange={event => update({ head: event.target.checked ? 'WORKTREE' : 'HEAD' })} />监听当前仓库已跟踪文件的未提交改动</label>
@@ -96,10 +102,11 @@ export function ProjectDialog({ project }: { project?: Project }) {
         {needsTrust ? <div className="authorize">
           {form.mode === 'comment' ? <p><strong>仅发布评论</strong>：自动发布评审建议和已授权的评论回复，不修改代码。Approve 必须由你手动确认。</p> : <p><strong>{modeName[form.mode]}</strong>：允许 Codex 在独立工作树中编辑文件{form.test !== 'none' ? '，并在本机运行此仓库选定的测试命令' : ''}。仅对可信仓库启用。</p>}
           {form.mode === 'publish' && <p className="error">允许自动发布评审、回复评论、提交并推送修复、创建 PR。不自动批准或合并。{form.test === 'none' && '必须选择项目测试。'}</p>}
-          <label>输入「{slug || '仓库标识'}」确认授权<input value={confirm} autoComplete="off" onChange={event => setConfirm(event.target.value)} /></label>
-        </div> : <p className="form-note"><LockKeyhole size={15} />只读评审会自动调用已登录的 Codex CLI，相关代码会交给其配置的模型。不自动推送或发布评论。</p>}
+          <label>输入「{slug || '仓库标识'}」确认授权<input name="confirm" value={confirm} disabled={!slug} aria-invalid={attempted && !!slug && unconfirmed} placeholder={slug || '请先填写仓库'} autoComplete="off" onChange={event => setConfirm(event.target.value)} /></label>
+          {attempted && slug && issue && <span className="error" role="alert">{issue}</span>}
+        </div> : <p className="form-note"><LockKeyhole size={15} />评审时调用本地 Codex CLI，相关代码会交给其配置的模型。只读模式不推送或发布评论。</p>}
       </div>
-      <div className="form-actions"><button className="btn" type="button" onClick={() => show(null)}>取消</button><button className="btn primary" disabled={busy || !slug || needsTrust && confirm !== slug || form.mode === 'publish' && form.test === 'none'}>{project ? '保存设置' : '添加并同步'}</button></div>
+      <div className="form-actions"><button className="btn" type="button" onClick={() => show(null)}>取消</button><button className="btn primary" disabled={busy}>{busy ? '正在保存…' : project ? '保存设置' : '添加并同步'}</button></div>
     </form>
   </Dialog>
 }
@@ -166,14 +173,13 @@ export function Repositories() {
 export function Automation() {
   const { data, post, busy, go, notify } = useLive()
   const [settings, set] = useState(data.settings)
-  const [authors, setAuthors] = useState(settings.authors.join(', '))
   const [area, setArea] = useState('')
   const update = (patch: Partial<Settings>) => set(previous => ({ ...previous, ...patch }))
-  function rule(key: 'autoReview' | 'autoValidate' | 'autoFix' | 'autoReply' | 'pullIssues' | 'pullTasks' | 'autoImplement', name: string, description: string) {
+  function rule(key: 'autoReviewLocal' | 'autoValidate' | 'autoFix' | 'autoReply' | 'pullIssues' | 'pullTasks' | 'autoImplement', name: string, description: string) {
     return <div className="rule"><div><strong>{name}</strong><p>{description}</p></div><Toggle label={name} checked={settings[key]} onChange={value => update({ [key]: value })} /></div>
   }
   async function save() {
-    const draft = { ...settings, authors: [...new Set(authors.split(/[,，\n]/).map(value => value.trim()).filter(Boolean))] }
+    const draft = { ...settings, reviewRules: data.settings.reviewRules }
     if (draft.interval < 30 || draft.interval > 86400) { notify('同步间隔为 30 至 86400 秒。', true); return }
     if (await post('settings', draft, '已保存规则并开始同步')) set(draft)
   }
@@ -182,12 +188,12 @@ export function Automation() {
     <div className="page-heading"><h1>自动化规则</h1><button className="btn primary" disabled={busy} onClick={save}><Save size={15} />保存规则</button></div>
     <p className="settings-note">按仓库授予的权限自动执行。<button className="link" onClick={() => go('repos')}>管理仓库与凭据</button></p>
     <section className="panel setting-block"><h2><Settings2 size={18} />事件同步</h2>
-      <div className="rule"><div><strong>定期同步与 Webhook</strong><p>服务运行时自动同步。收到已配置的 Webhook 后立即重新拉取。</p></div>
+      <div className="rule"><div><strong>定期同步与 Webhook</strong><p>当前每 {data.settings.interval} 秒同步一次。GitHub Webhook {data.diagnostics.githubHook ? '已启用' : '未启用'}，ADO Webhook {data.diagnostics.azureHook ? '已启用' : '未启用'}。</p></div>
         <label className="seconds"><input type="number" min={30} max={86400} value={settings.interval || ''} onChange={event => update({ interval: Number(event.target.value) })} />秒</label></div>
     </section>
-    <section className="panel setting-block"><h2><CodeXml size={18} />我的评审</h2>
-      {rule('autoReview', '自动评审代码变更', '只生成评审意见。授权后可自动发布评论，但绝不会自动 Approve 或合并。')}
-      <label className="author-field">创建人名单<input value={authors} placeholder="留空表示全部，多个账号用逗号分隔" onChange={event => setAuthors(event.target.value)} /></label>
+    <section className="panel setting-block">
+      <AuthorSettings />
+      {data.projects.some(project => project.platform === 'local' && !project.sample) && rule('autoReviewLocal', '自动评审本地 Git 变更', '只适用于本地 Git 对比，不影响 GitHub 或 Azure DevOps 的 PR。')}
     </section>
     <section className="panel setting-block"><h2><GitPullRequest size={18} />我的 PR</h2>
       {rule('autoValidate', '自动验证新评论', '只检查其他人发来的有效评论，已处理的内容不会重复运行。')}

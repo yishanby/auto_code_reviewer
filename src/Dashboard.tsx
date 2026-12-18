@@ -5,10 +5,13 @@ import {
   Pause, Search, Sparkles, Timer, UserRound, X,
 } from 'lucide-react'
 import { useApp, type Scope } from './context'
+import { DemoRuleAction } from './DemoReviewRules'
+import { ReviewSelection } from './ReviewRules'
+import { reviewBatchLimit } from '../shared/model'
 import { questions, type Question } from './assistant'
 import { treeFor, workItems } from './local'
 import {
-  durationText, elapsed, implementationStage, isTask, itemLabel, mine, needsAttention, needsVote, originOf,
+  activityFor, durationText, elapsed, identityFor, implementationStage, isTask, itemLabel, mine, needsAttention, needsVote, newReview, originOf, replacePr,
   pending, people, progress, sourceOf, stage, statusOf, timeAgo,
   type PullRequest, type Task, type WorkItem,
 } from './domain'
@@ -150,13 +153,13 @@ function ItemTitle({ item }: { item: WorkItem }) {
   </div>
 }
 
-function PrRow({ pr }: { pr: PullRequest }) {
+function PrRow({ pr, selected, toggle }: { pr: PullRequest; selected: boolean; toggle?: () => void }) {
   const { openItem, now } = useApp()
   const approved = pr.approved.map(id => people[id].name).join('、')
   const approvalLabel = approved ? `${approved} 已批准` : '暂无批准人'
   const open = pending(pr).length
   return <tr onClick={() => openItem(pr)}>
-    <td><ItemTitle item={pr} /></td>
+    <td>{mine(pr) ? <ItemTitle item={pr} /> : <div className="review-title"><input type="checkbox" aria-label={`选择 PR #${pr.number} ${pr.title}`} checked={selected} disabled={!toggle} onClick={event => event.stopPropagation()} onChange={toggle} /><ItemTitle item={pr} /></div>}</td>
     <td><div className="review-signals"><StatusPill pr={pr} />
       {needsVote(pr) && <button className="approval-tag pending" onClick={event => { event.stopPropagation(); openItem(pr, 'approvals') }}>Need approval</button>}
       {!mine(pr) && pr.approved.includes('you') && <span className="approval-tag ok"><Check size={12} />Approved</span>}
@@ -166,7 +169,7 @@ function PrRow({ pr }: { pr: PullRequest }) {
     </button></td>
     <td className="person-cell">{mine(pr) ? <button className="avatars cell-action" title={approvalLabel} aria-label={`#${pr.number} ${approvalLabel}`} onClick={event => { event.stopPropagation(); openItem(pr, 'approvals') }}>
       {pr.approved.length ? pr.approved.map(person => <span key={person} className="approved-avatar"><Avatar person={person} size={27} /><span><Check size={8} strokeWidth={3.5} /></span></span>) : <span className="dash">—</span>}
-    </button> : <span className="author"><Avatar person={pr.author} size={25} />{people[pr.author].name}</span>}</td>
+    </button> : <div className="author-cell"><span className="author"><Avatar person={pr.author} size={25} />{people[pr.author].name}</span><DemoRuleAction pr={pr} compact /></div>}</td>
     <td className="comments-cell"><button className={`comment-count cell-action ${open && mine(pr) ? 'unread' : ''}`} onClick={event => { event.stopPropagation(); openItem(pr, 'comments') }} aria-label={`#${pr.number} ${pr.threads.length} 条评论，${open} 条未解决`} title={`${open} 条未解决`}>
       <MessageSquare size={16} />{pr.threads.length}
     </button></td>
@@ -258,14 +261,29 @@ function ListTools({ items, filter, update }: { items: WorkItem[]; filter: Filte
 }
 
 export function Dashboard() {
-  const { state, scope, setScope } = useApp()
+  const { state, scope, setScope, setState, go, now } = useApp()
+  const [selection, setSelection] = useState<string[]>([])
+  const keyFor = (pr: PullRequest) => `${pr.id}:${pr.revision ?? 0}`
+  const choose = (items: PullRequest[]) => setSelection(items.map(keyFor))
   const [filters, setFilters] = useState<Record<Scope, Filter>>({ mine: cleanFilter, reviews: cleanFilter, tasks: cleanFilter })
   const queue = questions(state).sort((left, right) => Number(isTask(right.item) === (scope === 'tasks')) - Number(isTask(left.item) === (scope === 'tasks')))
   const groups = { mine: state.prs.filter(mine), reviews: state.prs.filter(pr => !mine(pr)), tasks: state.tasks }
   const tasks = scope === 'tasks'
   const filter = filters[scope]
-  const update = (patch: Partial<Filter>) => setFilters(previous => ({ ...previous, [scope]: { ...previous[scope], ...patch } }))
+  const update = (patch: Partial<Filter>) => {
+    if (patch.asc === undefined || patch === cleanFilter) choose([])
+    setFilters(previous => ({ ...previous, [scope]: { ...previous[scope], ...patch } }))
+  }
   const visible = groups[scope].filter(item => matches(item, filter)).sort((left, right) => (left.updated - right.updated) * (filter.asc ? 1 : -1))
+  const eligible = visible.filter((item): item is PullRequest => !isTask(item) && !mine(item) && !item.draft && item.review?.phase !== 'running' && !!identityFor(state.connections, item))
+  const picked = eligible.filter(item => selection.includes(keyFor(item)))
+  function review() {
+    setState(previous => picked.reduce((next, pr) => {
+      const run = newReview('running', now, '手动评审当前版本')
+      return replacePr(next, { ...pr, review: run }, activityFor(pr, run.reason, 'review', now))
+    }, previous))
+    choose([])
+  }
   return <main className="container dashboard">
     <div className="page-heading">
       <h1>工作台</h1>
@@ -275,12 +293,15 @@ export function Dashboard() {
     <section className="workspace-list panel" aria-label="工作列表">
       <div className="list-bar">
         <div className="tabs" role="group" aria-label="工作分类">
-          {scopes.map(({ id, label, icon: Icon }) => <button key={id} className={scope === id ? 'active' : ''} aria-pressed={scope === id} onClick={() => setScope(id)}>
+          {scopes.map(({ id, label, icon: Icon }) => <button key={id} className={scope === id ? 'active' : ''} aria-pressed={scope === id} onClick={() => { choose([]); setScope(id) }}>
             <Icon size={17} strokeWidth={1.9} />{label}<span>{groups[id].length}</span>
           </button>)}
         </div>
         <ListTools key={scope} items={groups[scope]} filter={filter} update={update} />
       </div>
+      {scope === 'reviews' && <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(pr => pr.review?.phase === 'complete').length} choose={choose} review={review}>
+        <div className="author-summary"><button className="link" onClick={() => go('rules')}>管理自动评审规则</button></div>
+      </ReviewSelection>}
       <table className={`work-table ${scope}`}>
         <thead><tr>
           <th>{tasks ? '任务' : 'Pull Request'}</th><th>状态</th><th>{tasks ? '目标仓库' : '构建'}</th>
@@ -288,7 +309,8 @@ export function Dashboard() {
           <th aria-sort={filter.asc ? 'ascending' : 'descending'}><button onClick={() => update({ asc: !filter.asc })}>更新时间{filter.asc ? <ArrowUp size={13} /> : <ArrowDown size={13} />}</button></th>
           <th aria-label="操作" />
         </tr></thead>
-        <tbody>{visible.map(item => isTask(item) ? <TaskRow key={item.id} task={item} /> : <PrRow key={item.id} pr={item} />)}</tbody>
+        <tbody>{visible.map(item => isTask(item) ? <TaskRow key={item.id} task={item} /> : <PrRow key={item.id} pr={item} selected={picked.includes(item)}
+          toggle={!eligible.includes(item) || picked.length >= reviewBatchLimit && !picked.includes(item) ? undefined : () => choose(picked.includes(item) ? picked.filter(entry => entry !== item) : [...picked, item])} />)}</tbody>
       </table>
       {!visible.length && <Empty title="没有符合条件的结果"><button className="link" onClick={() => update(cleanFilter)}>清空筛选与搜索</button></Empty>}
     </section>

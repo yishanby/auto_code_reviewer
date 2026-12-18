@@ -147,7 +147,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
           prs.push({ ...initialize(prId(project, number), result, me(detail.createdBy) ? 'mine' : 'review', number),
             myApproval: vote >= 5 ? 'approved' : vote < 0 ? 'changes' : 'pending',
             title: detail.title, description: description(detail.description), updated, url: prLink(number), author: display(detail.createdBy),
-            authorId: detail.createdBy.uniqueName || detail.createdBy.id, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
+            authorId: detail.createdBy.id, authorAccount: detail.createdBy.uniqueName, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
             head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
             draft: detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
             approvals: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) >= 5).map(display),

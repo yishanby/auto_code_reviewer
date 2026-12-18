@@ -1,13 +1,15 @@
 import { basename, relative } from 'node:path'
 import { z } from 'zod'
-import { canEdit, isWork, type Diagnostics, type DiffPreview, type Project, type ProjectInput, type WorkItem } from '../shared/model'
+import { repositorySlug } from '../shared/repository'
+import { canEdit, isWork, manualReviewReason, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type WorkItem } from '../shared/model'
 import { codexProgram, localCodex, type Assistant } from './codex'
+import { Conversations, type ThreadReader } from './conversations'
 import { validIdentity } from './auth'
 import { ManualApprovals } from './approvals'
 import { cleanupReason, compare, localReview, previewChanges, release, validateRoot, verifyProject } from './git'
 import { clientFor, type ClientFactory } from './providers'
 import type { Feed } from './providers/api'
-import { assign, ingestTask, reconcile } from './reconcile'
+import { assign, discussionToken, ingestTask, reconcile } from './reconcile'
 import { sampleSource } from './sample'
 import { Store } from './store'
 import { clean, credentialPattern, hash, InputError, localPath, messageOf, randomId, run } from './system'
@@ -17,31 +19,28 @@ const tokenRef = z.string().trim().max(80).regex(credentialPattern, '只能填�
 const ghRef = z.union([z.literal('gh'), tokenRef])
 const adoRef = z.union([z.literal('az'), tokenRef])
 const short = z.string().trim().max(240)
+const ruleTarget = z.object({ project: short.min(1), author: short.min(1) }).strict()
+const reviewSchema = z.object({ item: short.min(1), token: z.string().min(1).max(600), previous: z.string().max(64).default('') }).strict()
 const settingsSchema = z.object({
   root: z.string().trim().min(1).max(900), interval: z.number().int().min(30).max(86400),
-  autoReview: z.boolean(), autoValidate: z.boolean(), autoFix: z.boolean(), autoReply: z.boolean(),
-  pullTasks: z.boolean(), pullIssues: z.boolean(), autoImplement: z.boolean(), authors: z.array(short).max(300),
+  reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean() })).max(300), autoReviewLocal: z.boolean(),
+  autoValidate: z.boolean(), autoFix: z.boolean(), autoReply: z.boolean(),
+  pullTasks: z.boolean(), pullIssues: z.boolean(), autoImplement: z.boolean(),
   routes: z.record(z.string().min(1).max(400), z.string().max(100)), githubIdentity: ghRef, azureIdentity: adoRef,
 }).strict()
 
 const projectSchema = z.object({
-  id: z.string().optional(), platform: z.enum(['local', 'github', 'azure']), slug: short,
+  id: z.string().optional(), platform: z.enum(['local', 'github', 'azure']), slug: z.string().trim().max(2048),
   path: z.string().trim().max(900).default(''), identity: z.union([z.literal(''), ghRef, adoRef]).default(''),
   mode: z.enum(['review', 'comment', 'edit', 'publish']).default('review'), test: z.enum(['none', 'npm', 'node', 'dotnet', 'pytest']).default('none'),
   enabled: z.boolean().default(true), base: short.default('HEAD~1'), head: short.default('HEAD'), user: short.default(''),
   confirm: short.optional(),
 }).strict()
 
-function slugValid(input: ProjectInput) {
-  const parts = input.slug.split('/')
-  if (input.platform === 'github') return parts.length === 2 && /^[\w-]+$/.test(parts[0]) && /^[\w.-]+$/.test(parts[1]) && !/^\.+$/.test(parts[1])
-  if (input.platform === 'azure') return parts.length === 3 && /^[\w-]+$/.test(parts[0]) && parts.every(part => part === part.trim() && /^[\p{L}\p{N}_.() -]+$/u.test(part) && !/^\.+$/.test(part))
-  return !!input.path && !!input.slug && !/[\\/\0]/.test(input.slug)
-}
-
 export class Service {
   worker: Worker
   readonly approvals: ManualApprovals
+  readonly conversations: Conversations
   private syncPromise?: Promise<void>
   private scheduled = false
   private stopped = false
@@ -50,8 +49,9 @@ export class Service {
   private cleaning = false
   diagnostics: Diagnostics
 
-  constructor(readonly store: Store, readonly factory: ClientFactory = clientFor, assistant?: Assistant) {
-    this.worker = new Worker(store, assistant ?? localCodex(store.home), factory)
+  constructor(readonly store: Store, readonly factory: ClientFactory = clientFor, assistant?: Assistant, threads?: ThreadReader) {
+    this.conversations = new Conversations(store, threads)
+    this.worker = new Worker(store, assistant ?? localCodex(store.home), factory, this.conversations)
     this.approvals = new ManualApprovals(store)
     this.diagnostics = {
       codex: '检测中', git: '检测中', database: store.location, syncing: [],
@@ -62,6 +62,7 @@ export class Service {
 
   async start() {
     this.store.recover()
+    this.worker.enforceReviewRules()
     const info = (program: string) => run(program, ['--version'], { timeout: 10000 }).then(value => value.trim().slice(0, 100), () => '不可用')
     ;[this.diagnostics.git, this.diagnostics.codex] = await Promise.all([info('git'), info(codexProgram())])
     this.store.version++
@@ -133,14 +134,59 @@ export class Service {
     for (const project of Object.values(settings.routes)) if (project && !this.store.get('project', project)) throw new InputError('映射的仓库不存在。')
     const previous = this.store.settings
     this.store.transaction(() => {
-      this.store.put('config', settings)
+      this.store.put('config', { ...settings, reviewRules: previous.reviewRules })
       for (const item of this.store.rows('item')) {
         if (!item.project && item.area && !item.closed && previous.routes[item.area] !== settings.routes[item.area] && !item.linkedRepo && !item.choices?.length) {
           ingestTask(this.store, { ...item, question: undefined })
         }
       }
     })
+    if (previous.autoReviewLocal && !settings.autoReviewLocal) this.worker.enforceReviewRules()
     this.sync()
+  }
+
+  reviewRule(value: unknown) {
+    const { project, author, action } = ruleTarget.extend({ action: z.enum(['enable', 'disable', 'delete']) }).parse(value)
+    const settings = this.store.settings
+    const reviewRules = updateReviewRules(settings.reviewRules, project, author, action)
+    if (reviewRules === settings.reviewRules) return
+    if (action === 'enable') {
+      const repo = this.store.get('project', project)
+      if (!repo?.enabled || repo.platform === 'local') throw new InputError('请选择已启用的远端仓库。')
+      if (!this.store.rows('item').some(item => item.project === project && item.platform === repo.platform && reviewAuthorKey(item) === author)) {
+        throw new InputError('请从该仓库已同步的他人 PR 中选择作者。')
+      }
+      if (reviewRules.length > 300) throw new InputError('最多可添加 300 条自动评审规则。')
+    }
+    this.store.put('config', { ...settings, reviewRules })
+    if (action !== 'enable') this.worker.enforceReviewRules()
+    this.sync()
+  }
+
+  reviewOnce(value: unknown) {
+    const result = this.reviewBatch([value])
+    if (!result.queued) throw new InputError(result.skipped[0].reason)
+  }
+
+  reviewBatch(value: unknown) {
+    const requests = z.array(reviewSchema).min(1).max(reviewBatchLimit).parse(value)
+    const result: ReviewBatchResult = { queued: 0, skipped: [] }
+    this.store.transaction(() => {
+      for (const request of requests) {
+        const item = this.store.get('item', request.item)
+        const reason = !item ? '工作项不存在。' : manualReviewReason(item, this.store.get('project', item.project)) ||
+          (reviewToken(item) !== request.token ? '代码版本已更新，请刷新后重试。' : (item.lastJob || '') !== request.previous ? '已评审或作业状态已变化。' : '')
+        if (!item || reason) {
+          result.skipped.push({ item: request.item, reason })
+          continue
+        }
+        this.store.enqueue(item, 'review', randomId(), '', false)
+        this.store.message(item.session, 'event', '手动评审当前版本', item.head)
+        result.queued++
+      }
+    })
+    if (result.queued && !this.cleaning) this.worker.pump()
+    return result
   }
 
   async project(value: unknown, sample = false) {
@@ -150,10 +196,11 @@ export class Service {
     if (input.path) input.path = localPath(input.path, true)
     if (input.platform === 'local') {
       input.slug ||= basename(input.path)
+      if (!input.path || input.slug.length > 240 || /[\\/\0]/.test(input.slug)) throw new InputError('请指定本地 Git 根目录。')
       if (input.mode === 'publish' || input.mode === 'comment') throw new InputError('本地仓库不能自动发布。')
-    }
+    } else input.slug = repositorySlug(input.platform, input.slug)
     if (input.identity && !validIdentity(input.platform, input.identity)) throw new InputError('访问凭据必须与所选平台一致。')
-    if (!slugValid(input)) throw new InputError('仓库标识格式不正确，请使用 owner/repo、组织/项目/仓库，或本地 Git 根目录。')
+    if (!input.slug) throw new InputError('仓库标识格式不正确，请使用 owner/repo、组织/项目/仓库，或本地 Git 根目录。')
     const id = hash(input.platform + ':' + (input.platform === 'local' ? input.path : input.slug).toLowerCase()).slice(0, 20)
     if (current && current.id !== id) throw new InputError('不能更换已有项目的仓库标识，请单独添加。')
     if (!current && this.store.get('project', id)) throw new InputError('该仓库已经添加。', 409)
@@ -224,6 +271,23 @@ export class Service {
     const input = data.intent === 'answer' ? `问题：${item.question}\n答复：${data.text}` : data.text
     this.store.transaction(() => {
       if (this.store.enqueue(item, kind, data.nonce, clean(input), false)) this.store.message(item.session, 'user', data.text, item.head)
+    })
+    if (!this.cleaning) this.worker.pump()
+  }
+
+  recheck(value: unknown) {
+    const data = z.object({ item: short, head: short, comment: short, updated: z.number(), nonce: z.string().uuid() }).strict().parse(value)
+    const item = this.store.get('item', data.item)
+    if (!item || item.kind !== 'mine' || item.closed || !this.store.get('project', item.project)?.enabled) throw new InputError('只能复核自己开放 PR 的评论。')
+    if (item.question || ['running', 'queued'].includes(item.state)) throw new InputError('请先完成当前 PR 的处理。', 409)
+    const comment = item.comments.find(entry => entry.id === data.comment)
+    const version = discussionToken(item, data.comment)
+    if (!version || item.head !== data.head || comment?.updated !== data.updated) throw new InputError('提交或评论已更新，请查看最新版本。', 409)
+    const input = '请结合当前代码、原始设计意图和评论串，只读复核选中评论是否合理。给出证据和建议，不修改代码，不向平台回复。'
+    this.store.transaction(() => {
+      if (this.store.enqueue(item, 'chat', data.nonce, input, false, { id: data.comment, version })) {
+        this.store.message(item.session, 'user', `只读复核 ${comment.author} 的评论 · ${comment.location}`, item.head)
+      }
     })
     if (!this.cleaning) this.worker.pump()
   }

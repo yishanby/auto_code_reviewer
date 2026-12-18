@@ -1,7 +1,8 @@
-import { Check, ChevronRight, ClipboardList, CodeXml, GitPullRequest, KeyRound, LockKeyhole, Pencil, Plus, Zap } from 'lucide-react'
+import { ChevronRight, ClipboardList, GitPullRequest, KeyRound, LockKeyhole, Pencil, Plus, Zap } from 'lucide-react'
 import { useApp } from './context'
-import { accessLabel, creators, defaultIdentity, identityFor, people, providers, repoKey, sourceStatus, withConnections, type Connections, type Provider, type Rules } from './domain'
-import { Avatar, ProviderIcon, Select, Toggle } from './ui'
+import { accessLabel, defaultIdentity, identityFor, providers, repoKey, sourceStatus, withConnections, type Connections, type Provider, type Rules } from './domain'
+import { ProviderIcon, Select, Toggle } from './ui'
+import { DemoReviewRules } from './DemoReviewRules'
 import { RootFolder } from './Workspace'
 import { sourcePath } from './local'
 import { changeRoute } from './routing'
@@ -25,20 +26,7 @@ export function Automation() {
     <div className="page-heading"><h1>自动化规则</h1><button className="btn primary" onClick={() => show({ kind: 'simulate' })}><Zap size={16} />模拟事件</button></div>
     <p className="settings-note">规则自动保存，从下一次事件开始生效。<button className="link" onClick={() => go('repos')}>管理监听来源与凭据</button></p>
     <section className="panel setting-block">
-      <h2><CodeXml size={19} />我的评审</h2>
-      <Rule label="自动评审新建或更新的 PR" description="仅评审有新代码的 PR，跳过草稿、描述更新和自己创建的 PR。" value={rules.autoReview} onChange={autoReview => update({ autoReview })} />
-      {rules.autoReview && <div className="creator-choices">
-        <strong>按创建人筛选</strong>
-        <div>
-          <button className={!rules.authors.length ? 'chosen' : ''} aria-pressed={!rules.authors.length} onClick={() => update({ authors: [] })}>所有创建人{!rules.authors.length && <Check size={14} />}</button>
-          {creators.map(person => {
-            const selected = rules.authors.includes(person)
-            return <button key={person} className={selected ? 'chosen' : ''} aria-pressed={selected} onClick={() => update({ authors: selected ? rules.authors.filter(id => id !== person) : [...rules.authors, person] })}>
-              <Avatar person={person} size={20} />{people[person].name}{selected && <Check size={14} />}
-            </button>
-          })}
-        </div>
-      </div>}
+      <DemoReviewRules />
     </section>
     <section className="panel setting-block">
       <h2><GitPullRequest size={18} />我的 PR</h2>

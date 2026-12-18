@@ -3,9 +3,92 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { Store } from '../server/store'
 import { assign, reconcile } from '../server/reconcile'
+import { autoReviews, needsApproval, noFindings, reviewAuthorKey, reviewToken } from '../shared/model'
 import { initialize } from '../server/providers/api'
 import { allowedBranch, once } from '../server/publish'
-import { directory, feed, project, review, testStore } from './support'
+import { directory, feed, project, review, ruleFor, testStore } from './support'
+
+test('automatic reviews default to off, including legacy all-author and unscoped settings', context => {
+  const store = testStore(context)
+  const repo = project()
+  const pr = review(repo)
+  assert.deepEqual(store.settings.reviewRules, [])
+  assert.equal(store.settings.autoReviewLocal, false)
+  for (const authors of [[], ['Taylor'], ['*'], ['github:taylor']]) {
+    const legacy = { ...store.settings, autoReview: true, authors }
+    Reflect.deleteProperty(legacy, 'reviewRules')
+    store.put('config', legacy)
+    assert.deepEqual(store.settings.reviewRules, [])
+    reconcile(store, [feed(repo, [pr])])
+    assert.equal(store.rows('run').length, 0)
+    assert.equal(store.get('item', pr.id)?.state, 'ignored')
+  }
+  assert.equal(autoReviews(pr, store.settings), false)
+})
+
+test('review selection uses the platform account, not display names, own PRs or local comparisons', context => {
+  const store = testStore(context)
+  const github = project()
+  const azure = project({ id: 'azure', platform: 'azure' })
+  const first = review(github, { author: 'Taylor', authorId: 'TAYLOR' })
+  const second = review(azure, { author: 'Taylor', authorId: 'TAYLOR' })
+  const different = review(azure, { id: 'same-name', author: 'Taylor', authorId: 'OTHER' })
+  const unknown = review(github, { id: 'no-user', author: 'unknown', authorId: 'unknown' })
+  assert.equal(reviewAuthorKey(first), 'github:taylor')
+  assert.equal(reviewAuthorKey(second), 'azure:taylor')
+  assert.equal(reviewAuthorKey(unknown), '')
+  assert.equal(reviewAuthorKey({ ...first, kind: 'mine' }), '')
+  assert.equal(reviewAuthorKey({ ...first, kind: 'issue' }), '')
+  assert.equal(reviewAuthorKey({ ...second, authorId: undefined }), '')
+  const settings = { ...store.settings, reviewRules: [ruleFor(first)] }
+  store.put('config', settings)
+  assert.equal(autoReviews({ ...first, platform: 'local' }, settings), false)
+  const another = project({ id: 'another', slug: 'example/another' })
+  const sameAuthor = review(another, { author: 'TAYLOR' })
+  const sync = () => reconcile(store, [feed(github, [first, unknown]), feed(azure, [second, different]), feed(another, [sameAuthor])])
+  sync()
+  assert.deepEqual(store.rows('run').map(job => job.item), [first.id])
+  store.put('config', { ...settings, reviewRules: [ruleFor(first), ruleFor(second), { ...ruleFor(sameAuthor), enabled: false }] })
+  sync()
+  assert.deepEqual(store.rows('run').map(job => job.item), [first.id, second.id])
+  store.put('config', { ...settings, reviewRules: [] })
+  sync()
+  assert.deepEqual(store.rows('run').map(job => job.state), ['superseded', 'superseded'])
+  store.put('config', settings)
+  sync()
+  assert.deepEqual(store.rows('run').map(job => job.state), ['queued', 'superseded'])
+})
+
+test('opting out keeps completed reviews, approval state, unanswered questions and manual work', context => {
+  const store = testStore(context)
+  const repo = project()
+  const pr = review(repo, { myApproval: 'pending' })
+  const waiting = review(repo, { id: 'waiting', state: 'waiting', question: 'Keep this?' })
+  const manual = review(repo, { id: 'manual' })
+  const previous = review(repo, { id: 'previous', state: 'ignored', findings: [], myApproval: 'pending' })
+  store.put('item', { ...pr, state: 'done', reviewed: reviewToken(pr), findings: [], summary: 'Clean' })
+  store.put('item', { ...previous, reviewed: reviewToken(previous) })
+  store.put('item', waiting)
+  store.put('item', manual)
+  store.enqueue(manual, 'review', 'once', '', false)
+  const sync = () => reconcile(store, [feed(repo, [pr, waiting, manual, previous])])
+  sync()
+  for (const item of [pr, previous]) {
+    const saved = store.get('item', item.id)!
+    assert.ok(noFindings(saved))
+    assert.ok(needsApproval(saved))
+  }
+  assert.equal(store.get('item', waiting.id)?.state, 'waiting')
+  assert.equal(store.get('item', manual.id)?.state, 'queued')
+  assert.equal(store.queued()?.automatic, false)
+  store.put('config', { ...store.settings, reviewRules: [ruleFor(pr)] })
+  sync()
+  assert.equal(store.rows('run').length, 1)
+  store.put('config', { ...store.settings, reviewRules: [] })
+  reconcile(store, [feed(repo, [{ ...pr, head: 'c'.repeat(40) }])])
+  assert.equal(needsApproval(store.get('item', pr.id)!), false)
+  assert.equal(store.queued(), undefined)
+})
 
 test('PR eligibility, metadata updates, redelivery and supersession by a new SHA', context => {
   const store = testStore(context)
@@ -14,10 +97,10 @@ test('PR eligibility, metadata updates, redelivery and supersession by a new SHA
   const sync = (details = {}) => reconcile(store, [feed(repo, [{ ...pr, ...details }])])
   sync({ draft: true })
   assert.equal(store.rows('run').length, 0)
-  store.put('config', { ...store.settings, authors: ['Other'] })
+  store.put('config', { ...store.settings, reviewRules: [{ ...ruleFor(pr), author: 'github:other' }] })
   sync()
-  assert.match(store.get('item', pr.id)!.note, /范围/)
-  store.put('config', { ...store.settings, authors: ['taylor'] })
+  assert.match(store.get('item', pr.id)!.note, /未开启/)
+  store.put('config', { ...store.settings, reviewRules: [ruleFor(pr)] })
   sync()
   sync({ title: 'New title', updated: 500 })
   sync({ base: 'a1'.repeat(20) })
@@ -112,12 +195,18 @@ test('SQLite recovers sessions and stops uncertain interrupted writes instead of
   const job = store.rows('run')[0]
   store.put('run', { ...job, state: 'running' })
   store.message(pr.session, 'user', 'Please confirm empty input')
+  store.rememberThread(pr.session, pr.project, false, 'read-only')
+  store.rememberThread(pr.session, pr.project, true, 'can-write')
+  store.rememberThread(pr.session, pr.project, false, 'next-read')
   assert.throws(() => store.transaction(() => { store.remove('item', pr.id); throw new Error('abort') }))
   store.close()
   const next = new Store(home)
   next.recover()
   assert.equal(next.get('item', pr.id)?.state, 'failed')
   assert.equal(next.get('run', job.id)?.state, 'failed')
+  assert.equal(next.threadFor(pr.session, pr.project, false), 'next-read')
+  assert.equal(next.threadFor(pr.session, pr.project, true), 'can-write')
+  assert.equal(next.threadFor(pr.session, 'other-project', true), undefined)
   assert.equal(next.messages(pr.session).length, 2)
   assert.deepEqual(next.search('empty input'), [pr.session])
   next.close()

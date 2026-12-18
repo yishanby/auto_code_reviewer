@@ -58,7 +58,7 @@ export function privateDirectory(path: string) {
   return realpathSync.native(path)
 }
 
-function environment() {
+export function environment() {
   const allowed = /^(?:path|pathext|systemroot|windir|comspec|programfiles(?:\(x86\))?|programdata|commonprogramfiles|appdata|localappdata|userprofile|username|home|homedrive|homepath|tmp|temp|tmpdir|lang|language|lc_\w+|term|shell|processor_architecture|number_of_processors|ssl_cert_file|node_extra_ca_certs|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|http_proxy|https_proxy|no_proxy)$/i
   const result: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'Never', NO_COLOR: '1', CI: 'true' }
   for (const [key, value] of Object.entries(process.env)) if (allowed.test(key)) result[key] = value

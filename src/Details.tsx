@@ -4,6 +4,7 @@ import {
   FileCode2, GitBranch, GitPullRequest, LoaderCircle, LockKeyhole, MessageSquare, Sparkles, UserRoundCheck,
 } from 'lucide-react'
 import { useApp } from './context'
+import { DemoRuleAction } from './DemoReviewRules'
 import { questionFor } from './assistant'
 import { currentItem, threadKey, treeFor } from './local'
 import {
@@ -249,6 +250,7 @@ export function Details({ item, tab }: { item: WorkItem; tab: DetailTab }) {
         {source && <button className="link" onClick={() => openItem(source)}>{itemLabel(source)} #{source.number}</button>}
       </div>
       {item.repo && <div className="identity-hint"><LockKeyhole size={12} />{identity ? `${identity.label} · ${accessLabel[identity.access]}` : '未配置访问凭据'}<span>仅演示</span></div>}
+      {!task && item.author !== 'you' && <DemoRuleAction pr={item} />}
     </div>
     <div className="detail-tabs" role="group" aria-label="详情分类">
       {[...panels, { id: 'review', label: 'Codex 对话', icon: Sparkles }].map(({ id, label, icon: Icon }) => <button key={id} className={`${id === tab ? 'active' : ''} ${id === 'checks' && !task && item.build === 'failed' ? 'failed' : ''}`} aria-pressed={tab === id} onClick={() => openItem(item, id as DetailTab)}><Icon size={15} />{label}</button>)}

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, FolderGit2, GitBranch, LoaderCircle, MessageSquarePlus, Sparkles } from 'lucide-react'
-import { canEdit, isWork, label, noFindings, type Platform, type WorkItem } from '../../shared/model'
+import { canEdit, isWork, label, noFindings, reviewBlocker, type Platform, type WorkItem } from '../../shared/model'
 import { ProviderIcon, Select } from '../ui'
 import { findProject, jobFor, linkedTree, useLive } from './client'
 
@@ -27,6 +27,7 @@ export function itemStatus(item: WorkItem) {
   if (item.state === 'running') return ['purple', isWork(item) ? '实现中' : item.kind === 'review' ? '评审中' : '处理中']
   if (item.state === 'queued') return ['blue', '排队中']
   if (item.draft) return ['gray', '草稿']
+  if (item.kind === 'review' && !reviewBlocker(item) && (item.state === 'idle' || item.state === 'ignored')) return ['gray', '未评审']
   if (item.state === 'ignored') return ['gray', '已跳过']
   if (item.conflict) return ['red', '有冲突']
   if (item.state === 'linked') return ['green', '已关联 PR']

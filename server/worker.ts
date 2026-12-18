@@ -1,10 +1,11 @@
 import { canComment, canEdit, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
 import type { Assistant, AssistantOutput } from './codex'
+import { Conversations, verifyLinkedTree } from './conversations'
 import { changedFiles, changesDigest, compare, fetchCommit, inspectTree, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
 import type { ClientFactory } from './providers'
 import { initialize, prId } from './providers/api'
 import { assertHead, once, publishTree } from './publish'
-import { commentToken, newComments, skipReason } from './reconcile'
+import { commentToken, discussionToken, newComments, skipReason } from './reconcile'
 import { identity } from './auth'
 import { Store } from './store'
 import { hash, InputError, messageOf } from './system'
@@ -35,7 +36,7 @@ export class Worker {
   private active?: { job: string; controller: AbortController }
   private draining?: Promise<void>
   private stopping = false
-  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory) {}
+  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations = new Conversations(store)) {}
 
   pump() {
     if (this.stopping || this.draining) return
@@ -62,13 +63,25 @@ export class Worker {
     else this.finish(run, 'cancelled', '已取消')
   }
 
+  enforceReviewRules() {
+    const settings = this.store.settings
+    for (const job of this.store.rows('run')) {
+      if (job.kind !== 'review' || job.automatic === false || !['running', 'queued'].includes(job.state)) continue
+      const item = this.store.get('item', job.item)
+      const reason = item?.kind === 'review' ? skipReason(item, settings) : '工作项已变化'
+      if (!reason) continue
+      if (this.active?.job === job.id) this.active.controller.abort(new Superseded(reason))
+      else this.finish(job, 'superseded', reason, { state: 'ignored' })
+    }
+  }
+
   retry(id: string) {
     const job = this.store.get('run', id)
     if (!job || !['failed', 'cancelled'].includes(job.state)) throw new InputError('此作业不可重试。')
     const item = this.store.get('item', job.item)
     if (!item || item.closed || job.head !== item.head || item.lastJob !== id) throw new InputError('工作项已更新，请查看新版本。')
     this.store.transaction(() => {
-      this.store.put('run', { ...job, state: 'queued', stage: '等待重试', error: undefined, finished: undefined, started: undefined })
+      this.store.put('run', { ...job, automatic: job.kind === 'review' ? false : job.automatic, state: 'queued', stage: '等待重试', error: undefined, finished: undefined, started: undefined })
       this.store.put('item', { ...item, state: 'queued', note: '等待重试' })
     })
     this.pump()
@@ -99,7 +112,7 @@ export class Worker {
   private async execute(job: TaskRun, signal: AbortSignal) {
     const item = this.store.get('item', job.item)
     const project = item && this.store.get('project', item.project)
-    if (!item || !project?.enabled || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || !this.store.get('project', item.origin)?.enabled) {
+    if (!item || !project?.enabled || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || job.kind === 'review' && item.kind !== 'review' || !this.store.get('project', item.origin)?.enabled) {
       this.finish(job, 'superseded', '工作项已经更新、停用或关闭')
       return
     }
@@ -114,12 +127,12 @@ export class Worker {
       signal.throwIfAborted()
       const current = this.store.get('item', item.id)
       const target = this.store.get('project', project.id)
-      if (!current || current.closed || !target?.enabled || !this.store.get('project', item.origin)?.enabled || current.head !== item.head || current.draft !== item.draft || current.project !== item.project ||
-        current.reviewToken !== item.reviewToken || target.mode !== project.mode || target.identity !== project.identity || target.path !== project.path || target.test !== project.test) {
+      if (!current || current.closed || current.kind !== item.kind || !target?.enabled || !this.store.get('project', item.origin)?.enabled || current.head !== item.head || current.draft !== item.draft || current.project !== item.project ||
+        reviewToken(current) !== reviewToken(item) || target.mode !== project.mode || target.identity !== project.identity || target.path !== project.path || target.test !== project.test) {
         throw new Superseded('工作项或权限已变化，已停止旧任务。')
       }
       const rules = this.store.settings
-      if (job.automatic && (job.kind === 'review' && skipReason(current, rules) || job.kind === 'edit' && !rules.autoFix || job.kind === 'implement' && !rules.autoImplement ||
+      if (job.automatic !== false && (job.kind === 'review' && skipReason(current, rules) || job.kind === 'edit' && !rules.autoFix || job.kind === 'implement' && !rules.autoImplement ||
         validation && !rules.autoValidate || item.kind === 'issue' && !rules.pullIssues || item.kind === 'task' && item.platform === 'azure' && !rules.pullTasks)) {
         throw new Superseded('当前工作项已不符合自动化规则。')
       }
@@ -127,7 +140,8 @@ export class Worker {
         validation && !rules.autoValidate) {
         throw new Error('执行期间自动化权限发生变化，已停止。请确认配置后重试。')
       }
-      if (validating.some(original => !current.comments.some(note => note.id === original.id && note.body === original.body && note.incoming && !note.resolved))) {
+      if (job.focusComment && (current.kind !== 'mine' || job.focusComment.version !== discussionToken(current, job.focusComment.id)) ||
+        validating.some(original => !current.comments.some(note => note.id === original.id && note.body === original.body && note.incoming && !note.resolved))) {
         throw new Superseded('评审意见已更新或解决，未按旧评论继续处理。')
       }
     }
@@ -145,7 +159,9 @@ export class Worker {
     let ownedChanges = false
     try {
       assertCurrent()
-      const source = await sourceFor(project, this.store.home)
+      const linked = validation || job.kind === 'chat' ? await this.conversations.resolve(item, project) : undefined
+      const useLocalSource = linked && await revision(linked.cwd, item.base).catch(() => '') === item.base
+      const source = useLocalSource ? linked.cwd : await sourceFor(project, this.store.home)
       const work = isWork(item)
       const branch = branchFor(item, project)
       let sha = item.head
@@ -156,47 +172,62 @@ export class Worker {
         else sha = await remoteHead(source, project, settings, item.linkedBranch || item.target, signal)
       }
       if (!sha) throw new Error('目标分支尚无可用的提交。')
-      await fetchCommit(source, project, settings, sha, signal)
+      if (!useLocalSource) await fetchCommit(source, project, settings, sha, signal)
       let patch = ''
       let stats: Partial<WorkItem> = {}
       if (!work) {
-        await fetchCommit(source, project, settings, item.base, signal)
+        if (!useLocalSource) await fetchCommit(source, project, settings, item.base, signal)
         const diff = await compare(source, item.base, sha, item.platform === 'local' && item.source === 'WORKTREE')
         if (item.platform === 'local' && !item.reviewToken?.endsWith(diff.fingerprint)) throw new Superseded('本地变更已更新，等待重新同步。')
         patch = diff.patch
         stats = { files: diff.files, added: diff.added, removed: diff.removed }
       }
       assertCurrent()
-      stage('分配独立工作树')
-      tree = await prepareTree(this.store, project, source, item, sha, !writable, branch)
-      const checkout = tree
-      const dirtyAtStart = await inspectTree(checkout)
-      if (checkout.blocked) throw new Error(`工作树已保护：${checkout.blocked}`)
-      if (dirtyAtStart.changed) {
-        const digest = await changesDigest(checkout)
-        const legacy = checkout.changeHash === digest ? null : await previewChanges(checkout)
-        if (legacy && (legacy.truncated || checkout.changeHash !== hash(legacy.patch)) || publishing && job.kind !== 'chat') throw new Error('工作树存在尚未确认的本地改动，未覆盖或推送。请先检查变更。')
+      let dirtyAtStart = false
+      const allocate = async () => {
+        stage('准备独立工作树')
+        const managedSource = useLocalSource ? await sourceFor(project, this.store.home) : source
+        if (useLocalSource) await fetchCommit(managedSource, project, settings, sha, signal)
+        const checkout = await prepareTree(this.store, project, managedSource, item, sha, !writable, branch)
+        dirtyAtStart = (await inspectTree(checkout)).changed
+        if (checkout.blocked) throw new Error(`工作树已保护：${checkout.blocked}`)
+        if (dirtyAtStart) {
+          const digest = await changesDigest(checkout)
+          const legacy = checkout.changeHash === digest ? null : await previewChanges(checkout)
+          if (legacy && (legacy.truncated || checkout.changeHash !== hash(legacy.patch)) || publishing && job.kind !== 'chat') throw new Error('工作树存在尚未确认的本地改动，未覆盖或推送。请先检查变更。')
+        }
+        ownedChanges = true
+        return checkout
       }
-      ownedChanges = true
+      if (!linked) tree = await allocate()
       const ask = async (kind: TaskRun['kind'], canWrite: boolean, instruction: string, comments: Comment[] = []) => {
         assertCurrent()
-        const before = canWrite ? undefined : await changesDigest(checkout)
-        stage(`Codex · ${jobNames[kind]}`)
-        const session = this.store.get('session', item.session)
-        const resume = session && session.project === project.id && session.writable === canWrite
+        const original = !canWrite ? linked : undefined
+        const cwd = original?.cwd || tree?.path
+        if (!cwd) throw new Error('未准备评审工作树。')
+        if (original) await verifyLinkedTree(project, item, original.cwd)
+        const before = !canWrite && tree ? await changesDigest(tree) : undefined
+        assertCurrent()
+        stage(`Codex · ${jobNames[kind]}${original ? ' · 原开发会话' : ''}`)
         const output = await this.assistant({
-          item, cwd: checkout.path, kind, writable: canWrite, instruction, comments, patch, signal,
-          history: this.store.messages(item.session, 12), thread: resume ? session.thread : undefined,
+          item, cwd, kind, writable: canWrite, instruction, comments, patch, signal,
+          history: this.store.messages(item.session, 12), thread: original?.thread ?? this.store.threadFor(item.session, project.id, canWrite),
           onStage: stage, onThread: thread => {
-            this.store.put('session', { id: item.session, project: project.id, writable: canWrite, thread })
+            if (!original) this.store.rememberThread(item.session, project.id, canWrite, thread)
             active = { ...active, thread }
             this.store.put('run', active)
           },
         })
         assertCurrent()
-        const after = await inspectTree(checkout)
+        if (original) {
+          await verifyLinkedTree(project, item, original.cwd)
+          if (active.thread !== original.thread) throw new Error('Codex 未续接已关联的会话，未采用本次结果。')
+          return output
+        }
+        if (!tree) throw new Error('未准备独立工作树。')
+        const after = await inspectTree(tree)
         if (after.head !== sha) throw new Error('工作树提交已被更改，系统不再自动处理。')
-        if (!canWrite && before !== await changesDigest(checkout)) {
+        if (!canWrite && before !== await changesDigest(tree)) {
           ownedChanges = false
           throw new Error('只读任务产生了文件改动，已保留工作树并停止。')
         }
@@ -210,6 +241,7 @@ export class Worker {
       }
       if (job.kind === 'review' || job.kind === 'answer' && item.kind === 'review') {
         const result = await ask('review', false, job.input)
+        assertCurrent()
         if (result.question) return wait(result)
         reply([result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n'))
         if (commenting && result.findings.length) {
@@ -225,11 +257,13 @@ export class Worker {
         return
       }
       if (job.kind === 'chat' || job.kind === 'answer' && !writable && !validation) {
-        const result = await ask(job.kind, false, job.input)
-        if (result.question) return wait(result)
-        reply(result.summary)
-        this.finish(job, 'done', dirtyAtStart.changed ? '本地改动已保留' : '已答复', { ...stats, summary: item.summary || result.summary,
-          state: item.linked && work ? 'linked' : dirtyAtStart.changed ? 'local' : 'done' })
+        const comments = job.focusComment ? item.comments.filter(comment => comment.id === job.focusComment!.id) : []
+        const result = await ask(job.kind, false, job.input, comments)
+        assertCurrent()
+        if (result.question && !job.focusComment) return wait(result)
+        reply([result.summary, result.question].filter(Boolean).join('\n\n'))
+        this.finish(job, 'done', dirtyAtStart ? '本地改动已保留' : '已答复', { ...stats, summary: item.summary || result.summary,
+          state: item.linked && work ? 'linked' : dirtyAtStart ? 'local' : 'done' })
         return
       }
       let decisions: Comment[] = []
@@ -256,6 +290,8 @@ export class Worker {
       let published: Awaited<ReturnType<typeof publishTree>> | undefined
       const edit = writable && (!validation || !!instruction)
       if (edit) {
+        tree ??= await allocate()
+        const checkout = tree
         const kind = validation ? 'edit' : job.kind
         let result = await ask(kind, true, instruction)
         if (result.question) return wait(result)
@@ -297,7 +333,7 @@ export class Worker {
         const created = published.createdPr
         const linked = initialize(prId(project, created.number), project, 'mine', created.number)
         this.store.put('item', { ...linked, session: item.session, linked: item.id, title: item.title, author: project.account || '我', url: created.url, source: branch, target: item.target, base: sha, head: published.sha, updated: Date.now() })
-        this.store.put('tree', { ...this.store.get('tree', checkout.id)!, item: linked.id })
+        this.store.put('tree', { ...this.store.get('tree', published.id)!, item: linked.id })
         this.finish(job, 'done', `已创建 PR #${created.number}`, { state: 'linked', source: branch, linked: linked.id, summary, checkResult: verification })
         return
       }
@@ -325,7 +361,8 @@ export class Worker {
         this.store.enqueue(saved, 'validate', `${saved.head}:${commentToken(newComments(saved))}`)
       }
     } catch (error) {
-      this.finish(job, signal.aborted ? 'cancelled' : error instanceof Superseded ? 'superseded' : 'failed', signal.aborted ? '已取消并保留工作树' : messageOf(error))
+      if (signal.reason instanceof Superseded) this.finish(job, 'superseded', signal.reason.message, { state: 'ignored' })
+      else this.finish(job, signal.aborted ? 'cancelled' : error instanceof Superseded ? 'superseded' : 'failed', signal.aborted ? '已取消并保留工作树' : messageOf(error))
     } finally {
       if (tree) {
         const saved = this.store.get('tree', tree.id)

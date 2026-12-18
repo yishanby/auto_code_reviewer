@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { TestContext } from 'node:test'
-import type { Project, WorkItem } from '../shared/model'
+import { reviewAuthorKey, type Project, type WorkItem } from '../shared/model'
 import type { AssistantOutput } from '../server/codex'
 import { initialize, prId, type Feed } from '../server/providers/api'
 import { Store } from '../server/store'
@@ -38,6 +38,10 @@ export function review(repo: Project, details: Partial<WorkItem> = {}): WorkItem
     ...initialize(prId(repo, 19), repo, 'review', 19), head: 'b'.repeat(40), base: 'a'.repeat(40), title: 'Update invite flow',
     author: 'Taylor', source: 'feat/invites', updated: 100, ...details,
   }
+}
+
+export function ruleFor(item: WorkItem) {
+  return { project: item.project, author: reviewAuthorKey(item), enabled: true }
 }
 
 export function feed(project: Project, prs: WorkItem[] = [], tasks: WorkItem[] = []): Feed {

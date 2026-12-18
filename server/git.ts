@@ -42,13 +42,14 @@ export function validateRoot(input: string, projects: Project[], home: string) {
   return root
 }
 
-function matchOrigin(project: Project, url: string) {
+export function matchOrigin(project: Project, url: string) {
   const value = decodeURIComponent(url.trim()).replace(/\.git$/i, '').replace(/\/$/, '').toLowerCase()
   const slug = project.slug.toLowerCase()
   if (project.platform === 'github') return [`https://github.com/${slug}`, `git@github.com:${slug}`, `ssh://git@github.com/${slug}`].includes(value)
   const [org, team, repo] = slug.split('/')
   return value.replace(/^https:\/\/[^/]+@dev\.azure\.com\//, 'https://dev.azure.com/') === `https://dev.azure.com/${org}/${team}/_git/${repo}` ||
-    value === `git@ssh.dev.azure.com:v3/${slug}` || value === `https://${org}.visualstudio.com/${team}/_git/${repo}`
+    value === `git@ssh.dev.azure.com:v3/${slug}` || value === `https://${org}.visualstudio.com/${team}/_git/${repo}` ||
+    value === `https://${org}.visualstudio.com/defaultcollection/${team}/_git/${repo}`
 }
 
 export async function verifyProject(project: Project) {
@@ -149,8 +150,10 @@ export async function inspectTree(tree: Checkout) {
 }
 
 export async function prepareTree(store: Store, project: Project, source: string, item: WorkItem, sha: string, readOnly: boolean, branch: string) {
-  const id = hash([project.id, item.session, readOnly ? `read:${sha}` : 'write'].join('/')).slice(0, 18)
-  const existing = store.get('tree', id)
+  const id = hash([project.id, item.session, readOnly ? 'read' : 'write'].join('/')).slice(0, 18)
+  const existing = store.get('tree', id) ?? (readOnly ? store.rows('tree')
+    .filter(tree => tree.readOnly && tree.project === project.id && tree.session === item.session)
+    .sort((left, right) => right.created - left.created)[0] : undefined)
   if (existing) {
     if (relative(existing.source, source)) throw new InputError('源码目录已更改，请先检查该会话原工作树。')
     const status = await inspectTree(existing)
@@ -160,7 +163,7 @@ export async function prepareTree(store: Store, project: Project, source: string
       if (status.changed || existing.blocked) throw new InputError('远端已有新提交，本地工作树仍有改动。请先处理本地改动，系统不会强制覆盖。')
       await git(existing.path, ['checkout', '--detach', '--no-overwrite-ignore', oid(sha)])
     }
-    const updated = { ...existing, sha, item: item.id, changed: status.changed, branch }
+    const updated = { ...existing, sha, item: item.id, changed: status.changed, branch, lastUsed: Date.now() }
     store.put('tree', updated)
     return updated
   }

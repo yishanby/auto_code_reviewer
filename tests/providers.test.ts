@@ -4,6 +4,7 @@ import { github } from '../server/providers/github'
 import { azure } from '../server/providers/azure'
 import { defaults } from '../server/store'
 import { buildStatus } from '../shared/model'
+import { repositorySlug } from '../shared/repository'
 import { project } from './support'
 import { identity, validIdentity } from '../server/auth'
 import { type Transport } from '../server/providers/api'
@@ -12,6 +13,22 @@ const settings = defaults()
 const githubRepo = project()
 const githubUser = { login: 'owner' }
 const sha = '1'.repeat(40)
+
+test('legacy visualstudio.com and current Azure URLs resolve to the same repository, including spaces and PR links', () => {
+  const expected = 'sample/Office Core/CopilotLumina'
+  for (const input of [expected, 'sample/Office%20Core/CopilotLumina', 'https://sample.visualstudio.com/Office%20Core/_git/CopilotLumina',
+    'https://sample.visualstudio.com/DefaultCollection/Office%20Core/_git/CopilotLumina/pullrequest/17?view=files',
+    'https://dev.azure.com/sample/Office%20Core/_git/CopilotLumina?path=%2FREADME.md']) {
+    assert.equal(repositorySlug('azure', input), expected)
+  }
+  assert.equal(repositorySlug('github', 'https://github.com/owner/repo/pull/9'), 'owner/repo')
+  assert.equal(repositorySlug('github', 'https://github.com/owner/repo.git'), 'owner/repo')
+  for (const input of ['https://sample.visualstudio.com.invalid/team/_git/repo', 'https://sample.visualstudio.com/team/_git/',
+    'https://sample.visualstudio.com/team/_git/bad%2Fname', 'https://sample.visualstudio.com/team/_git/bad%zz',
+    'https://user:private@dev.azure.com/org/team/_git/repo', 'https://github.com/owner/repo']) {
+    assert.equal(repositorySlug('azure', input), '')
+  }
+})
 const ghPull = {
   number: 314, title: 'Invite members', body: 'Update invite flow', author: githubUser, updatedAt: '2026-01-02T00:00:00Z',
   url: 'https://github.com/example/repository/pull/314', isDraft: false, isCrossRepository: false, mergeable: 'CONFLICTING',
@@ -131,6 +148,8 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   const result = await client.sync(azureRepo, settings)
   const [item] = result.prs
   assert.equal(item.kind, 'mine')
+  assert.equal(item.authorId, person.id)
+  assert.equal(item.authorAccount, person.uniqueName)
   assert.equal(item.source, 'feat/action')
   assert.equal(item.head, sha)
   assert.equal(await client.checkHead(item), sha)

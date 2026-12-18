@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
-import { buildStatus, isWork, jobNames, label, needsApproval, type Project, type WorkItem } from '../../shared/model'
+import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewBatchLimit, reviewRequest, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
+import { ReviewSelection } from '../ReviewRules'
 import { BuildState, Empty, Popup, Select } from '../ui'
 import { active, activeItem, elapsedTime, findProject, jobFor, useLive, type Scope } from './client'
 import { Association, Choices, Initials, ItemActions, itemStatus, OriginalLink, Pill, SourceIcon } from './Common'
 import { ApprovalLine } from './Approval'
+import { authorLabel, AuthorReview, AuthorSummary, PrReviewRule, reviewAuthors } from './ReviewAuthors'
 
 const scopes = [
   { id: 'mine', name: '我的 PR', icon: GitPullRequest },
@@ -93,17 +95,22 @@ function Hero({ items }: { items: WorkItem[] }) {
   </section>
 }
 
-function Row({ item }: { item: WorkItem }) {
+function Row({ item, selectAuthor, checked, toggle, full }: { item: WorkItem; selectAuthor: (author: string) => void; checked: boolean; toggle: () => void; full: boolean }) {
   const { data, open, time } = useLive()
   const project = findProject(data, item)
   const task = isWork(item)
   const taskOrigin = data.projects.find(entry => entry.id === item.origin)
   const local = item.platform === 'local'
+  const author = reviewAuthorKey(item)
+  const automatic = autoReviews(item, data.settings)
+  const disabled = manualReviewReason(item, project) || (full && !checked ? `每次最多选择 ${reviewBatchLimit} 项` : '')
   const title = local && item.kind === 'review' ? `${project?.slug} · ${item.title}` : item.title
   const comments = item.comments.length
   const findings = local && !task ? item.findings?.length || 0 : comments
-  return <tr onClick={() => open(item)}>
-    <td><div className="item-heading"><SourceIcon platform={item.platform} size={22} />
+  return <tr className={checked ? 'picked' : ''} onClick={() => open(item)}>
+    <td><div className="item-heading">
+      {item.kind === 'review' && <input type="checkbox" checked={checked} disabled={!!disabled} title={disabled || `选择 ${label(item)}`} aria-label={`选择 ${label(item)} ${item.title}`} onClick={event => event.stopPropagation()} onChange={toggle} />}
+      <SourceIcon platform={item.platform} size={22} />
       <div className="item-main"><div className="item-title"><button title={title} onClick={event => { event.stopPropagation(); open(item) }}>{title}</button><OriginalLink item={item} /></div>
         <div className="item-meta"><span title={task ? item.area || taskOrigin?.slug : project?.slug}>{task ? label(item) : project?.sample ? '本地样例' : project?.slug}</span>
           {!task && <span>{local ? item.head.slice(0, 8) : `#${item.number}`}</span>}
@@ -122,7 +129,10 @@ function Row({ item }: { item: WorkItem }) {
       <td className="person-cell">{item.kind === 'mine' ? <button className="avatars cell-action" aria-label={`审批人 ${item.approvals.join('、') || '无'}`} onClick={event => { event.stopPropagation(); open(item, 'approval') }}>
         {item.approvals.length ? item.approvals.slice(0, 3).map((name, index) => <span className="reviewer" key={`${name}-${index}`}><Initials name={name} /><i><Check size={8} strokeWidth={3} /></i></span>) : <span className="dash">—</span>}
         {item.approvals.length > 3 && `+${item.approvals.length - 3}`}
-      </button> : <span className="author"><Initials name={item.author} />{!local && <span title={item.author}>{item.author}</span>}</span>}</td>
+      </button> : author ? <div className="author-cell"><button className={`author select-author ${automatic ? 'enabled' : ''}`} title={`${authorLabel(item)} · ${automatic ? '自动评审已开启' : '选择作者并管理自动评审'}`}
+        aria-label={`筛选 ${authorLabel(item)} 的 PR${automatic ? '，此仓库已开启自动评审' : ''}`} onClick={event => { event.stopPropagation(); selectAuthor(author) }}>
+        <Initials name={item.author} /><span>{item.author}</span>
+      </button><PrReviewRule item={item} compact /></div> : <span className="author"><Initials name={item.author} />{!local && <span>{item.author}</span>}</span>}</td>
       <td className="comments-cell"><button className={`comment-count cell-action ${item.question ? 'unread' : ''}`} aria-label={`${label(item)} ${findings} 条${local ? '建议' : '评论'}`} onClick={event => { event.stopPropagation(); open(item, local ? 'summary' : 'comments') }}><MessageSquare size={16} />{findings}</button></td>
     </>}
     <td className="updated-cell"><time title={new Date(item.updated).toLocaleString()}>{item.updated ? timeAgo(item.updated, time) : '—'}</time></td>
@@ -132,9 +142,32 @@ function Row({ item }: { item: WorkItem }) {
 
 const cleanFilter = { text: '', person: '', platform: '', status: '', build: '', asc: false, archived: false, approvals: false }
 
+function selectionKey(item: WorkItem) {
+  return JSON.stringify(reviewRequest(item))
+}
+
+function ReviewToolbar({ eligible, picked, choose, author, local }: {
+  eligible: WorkItem[]; picked: WorkItem[]; choose: (items: WorkItem[]) => void; author?: WorkItem; local: boolean
+}) {
+  const { data, post, busy, notify } = useLive()
+  const multiple = author && data.items.some(item => item.project !== author.project && reviewAuthorKey(item) === reviewAuthorKey(author))
+  async function review() {
+    const result = await post<ReviewBatchResult>('review-batch', picked.map(reviewRequest))
+    if (!result) return
+    choose([])
+    const skipped = result.skipped.length ? `，跳过 ${result.skipped.length} 项：${result.skipped[0].reason}` : ''
+    notify(`已将 ${result.queued} 项加入评审队列${skipped}`, !!skipped)
+  }
+  return <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(currentReview).length} choose={choose} review={review} busy={busy}>
+    {!local && (author && !multiple ? <AuthorReview item={author} /> : <AuthorSummary author={author} />)}
+  </ReviewSelection>
+}
+
 export function Dashboard() {
   const { data, scope, setScope, show, go, busy, post } = useLive()
   const [filters, setFilters] = useState<Record<Scope, typeof cleanFilter>>({ mine: cleanFilter, review: cleanFilter, tasks: cleanFilter })
+  const [selection, setSelection] = useState<Set<string>>(new Set())
+  const choose = (items: WorkItem[]) => setSelection(new Set(items.map(selectionKey)))
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -145,17 +178,23 @@ export function Dashboard() {
     return () => window.removeEventListener('keydown', handler)
   }, [])
   const filter = filters[scope]
-  const update = (patch: Partial<typeof cleanFilter>) => setFilters(previous => ({ ...previous, [scope]: { ...previous[scope], ...patch } }))
+  const update = (patch: Partial<typeof cleanFilter>) => {
+    if (patch.asc === undefined || patch === cleanFilter) choose([])
+    setFilters(previous => ({ ...previous, [scope]: { ...previous[scope], ...patch } }))
+  }
   const tasks = scope === 'tasks'
   const list = data.items.filter(item => tasks ? isWork(item) : item.kind === scope)
-  const authors = [...new Set(list.map(item => item.author).filter(Boolean))]
+  const authors = reviewAuthors(list)
+  const selected = authors.get(filter.person)
   const statuses = [...new Set(list.map(item => itemStatus(item)[1]))]
   const visible = list.filter(item => {
-    const match = [item.title, label(item), item.source, findProject(data, item)?.slug, item.author, item.area, item.head].join(' ').toLowerCase()
+    const match = [item.title, label(item), item.source, findProject(data, item)?.slug, item.author, item.authorAccount, item.area, item.head].join(' ').toLowerCase()
     return match.includes(filter.text.trim().toLowerCase()) && (!filter.platform || item.platform === filter.platform) &&
-      (!filter.person || item.author === filter.person) && (!filter.status || itemStatus(item)[1] === filter.status) &&
+      (!filter.person || (item.platform === 'local' ? 'local' : reviewAuthorKey(item)) === filter.person) && (!filter.status || itemStatus(item)[1] === filter.status) &&
       (!filter.build || buildStatus(item.checks) === filter.build) && (!filter.approvals || needsApproval(item)) && (filter.archived || activeItem(data, item))
   }).sort((left, right) => (left.updated - right.updated) * (filter.asc ? 1 : -1))
+  const eligible = scope === 'review' ? visible.filter(item => !manualReviewReason(item, findProject(data, item))) : []
+  const picked = eligible.filter(item => selection.has(selectionKey(item)))
   const errors = data.projects.filter(project => project.enabled && project.syncError)
   const syncing = !!data.diagnostics.syncing.length
   const pending = [filter.status, filter.build, filter.archived, filter.approvals].filter(Boolean).length
@@ -168,13 +207,16 @@ export function Dashboard() {
     <Hero key={scope} items={data.items.filter(item => activeItem(data, item))} />
     <section className="panel workspace-list" aria-label="工作列表">
       <div className="list-bar"><div className="tabs" role="group" aria-label="工作分类">
-        {scopes.map(({ id, name, icon: Icon }) => <button key={id} className={scope === id ? 'active' : ''} aria-pressed={scope === id} onClick={() => setScope(id)}>
+        {scopes.map(({ id, name, icon: Icon }) => <button key={id} className={scope === id ? 'active' : ''} aria-pressed={scope === id} onClick={() => { choose([]); setScope(id) }}>
           <Icon size={17} />{name}<span>{data.items.filter(item => activeItem(data, item) && (id === 'tasks' ? isWork(item) : item.kind === id)).length}</span>
         </button>)}
       </div><div className="list-tools">
         <label className="search-box"><Search size={16} /><input ref={input} type="text" value={filter.text} onChange={event => update({ text: event.target.value })} onKeyDown={event => { if (event.key === 'Escape') update({ text: '' }) }} placeholder={tasks ? '搜索任务…' : '搜索 PR…'} aria-label="搜索工作项" />{filter.text ? <button onClick={() => update({ text: '' })} aria-label="清空搜索"><X size={14} /></button> : <kbd>/</kbd>}</label>
         {tasks && <Select className="source-select" label="任务来源" value={filter.platform} options={[{ value: '', label: '全部来源' }, { value: 'azure', label: 'ADO Task' }, { value: 'github', label: 'GitHub Issue' }, { value: 'local', label: '本地任务' }]} onChange={platform => update({ platform })} />}
-        {scope === 'review' && <Select className="source-select" label="按创建人筛选" value={filter.person} onChange={person => update({ person })} options={[{ value: '', label: '所有创建人' }, ...authors.map(name => ({ value: name, label: name }))]} />}
+        {scope === 'review' && <Select className="source-select" label="按创建人筛选" value={filter.person} onChange={person => update({ person })} options={[
+          { value: '', label: '所有创建人' }, ...[...authors].map(([value, item]) => ({ value, label: `${authorLabel(item)} · ${platformName[item.platform]}` })).sort((left, right) => left.label.localeCompare(right.label)),
+          ...(list.some(item => item.platform === 'local') ? [{ value: 'local', label: '本地 Git' }] : []),
+        ]} />}
         <Popup label="筛选" className="filter-menu" buttonClass={`btn small ${pending ? 'selected' : ''}`} trigger={<><ListFilter size={16} />筛选{pending || ''}</>}>
           {close => <><div className="filter-head"><strong>筛选</strong><button className="link" onClick={() => update(cleanFilter)}>重置</button></div>
             <label className="checkbox-line"><input type="checkbox" checked={filter.archived} onChange={event => update({ archived: event.target.checked })} />包含已关闭或暂停的工作项</label>
@@ -185,11 +227,13 @@ export function Dashboard() {
           </>}
         </Popup>
       </div></div>
+      {scope === 'review' && <ReviewToolbar eligible={eligible} picked={picked} choose={choose} author={selected} local={filter.person === 'local'} />}
       <table className={`work-table ${tasks ? 'tasks' : scope === 'mine' ? 'mine' : 'reviews'}`}>
         <thead><tr><th>{tasks ? '任务' : scope === 'mine' ? 'Pull Request' : 'Pull Request / 本地变更'}</th><th>状态</th><th>{tasks ? '目标仓库' : '构建'}</th>
           <th>{tasks ? '优先级' : scope === 'mine' ? '批准人' : '创建人'}</th><th>{tasks ? 'PR / WT' : scope === 'review' ? '评论 / 建议' : '评论'}</th>
           <th><button onClick={() => update({ asc: !filter.asc })}>更新时间{filter.asc ? <ArrowUp size={13} /> : <ArrowDown size={13} />}</button></th><th aria-label="留言" /></tr></thead>
-        <tbody>{visible.map(item => <Row item={item} key={item.id} />)}</tbody>
+        <tbody>{visible.map(item => <Row item={item} key={item.id} selectAuthor={person => update({ person })} checked={picked.includes(item)} full={picked.length >= reviewBatchLimit}
+          toggle={() => choose(picked.includes(item) ? picked.filter(entry => entry !== item) : [...picked, item])} />)}</tbody>
       </table>
       {!visible.length && <Empty title={list.length ? '没有符合条件的工作项' : syncing ? '正在同步…' : tasks ? '暂无分配给你的任务' : scope === 'mine' ? '暂无你创建的 PR' : '暂无评审记录'}>
         {syncing ? <LoaderCircle className="spin" size={17} /> : list.length ? <button className="link" onClick={() => update(cleanFilter)}>重置筛选</button> : <button className="link" onClick={() => go('repos')}>管理仓库与凭据<ArrowRight size={14} /></button>}
