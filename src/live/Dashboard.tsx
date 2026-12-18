@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
 import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewBatchLimit, reviewRequest, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
+import { ApprovalFilter } from '../ApprovalBadge'
 import { ReviewSelection } from '../ReviewRules'
 import { BuildState, Empty, Popup, Select } from '../ui'
 import { active, activeItem, elapsedTime, findProject, jobFor, useLive, type Scope } from './client'
-import { Association, Choices, Initials, ItemActions, itemStatus, OriginalLink, Pill, SourceIcon } from './Common'
-import { ApprovalLine } from './Approval'
+import { Association, Choices, Initials, ItemActions, itemStatus, OriginalLink, SourceIcon } from './Common'
+import { ApprovalShortcut, ReviewStatus } from './Approval'
 import { authorLabel, AuthorReview, AuthorSummary, PrReviewRule, reviewAuthors } from './ReviewAuthors'
 
 const scopes = [
@@ -68,7 +69,9 @@ function Hero({ items }: { items: WorkItem[] }) {
   const pending = !!current.question
   const isRunning = !pending && !!running
   const failed = current.state === 'failed'
-  const state = pending ? 'Codex 等你确认' : isRunning ? job!.stage : needsApproval(current) ? 'No findings · Need approval' : failed ? '本次执行需要检查' : current.state === 'local' ? 'Codex 已完成本地修改' : current.summary ? 'Codex 最近完成' : '已同步到工作台'
+  const ready = needsApproval(current)
+  const checks = buildStatus(current.checks)
+  const state = pending ? '等你确认' : isRunning ? job!.stage : ready ? 'No findings · Need approval' : failed ? '本次执行需要检查' : current.state === 'local' ? 'Codex 已完成本地修改' : current.reviewReports ? '最近完成的评审' : current.summary ? 'Codex 最近完成' : '已同步到工作台'
   return <section className={`banner live-hero ${pending ? 'question-banner' : ''}`} aria-label="Codex 工作进展">
     <div className="hero-art" aria-hidden="true" />
     <div className="hero-copy">
@@ -87,8 +90,11 @@ function Hero({ items }: { items: WorkItem[] }) {
         <span>{label(current)}{pending ? ` · ${current.title}` : current.head ? ` · ${current.head.slice(0, 8)}` : ''}</span><ChevronRight size={14} />
       </button>
       {pending ? <Choices key={current.id} item={current} /> : <div className="live-hero-action">
-        {isRunning ? <span className="progress-track moving"><span /></span> : <span className="summary-snippet">{current.note || current.summary || itemStatus(current)[1]}</span>}
-        <button className="link" onClick={() => open(current, current.state === 'local' ? 'changes' : 'summary')}>{needsApproval(current) ? '查看评审与审批' : current.state === 'local' ? '查看改动' : '查看详情'}<ArrowRight size={14} /></button>
+        {ready && (current.conflict || checks === 'failed' || checks === 'running') && <button className="link check-warning" onClick={() => open(current, 'checks')}>
+          <CircleAlert size={14} />{[current.conflict ? '有冲突' : '', checks === 'failed' ? '检查失败' : checks === 'running' ? '检查中' : ''].filter(Boolean).join(' · ')}
+        </button>}
+        {isRunning ? <span className="progress-track moving"><span /></span> : ready ? <ApprovalShortcut item={current} hero /> : <span className="summary-snippet">{current.note || current.summary || itemStatus(current)[1]}</span>}
+        <button className="link" onClick={() => open(current, current.state === 'local' ? 'changes' : 'summary')}>{current.state === 'local' ? '查看改动' : '查看详情'}<ArrowRight size={14} /></button>
         <button className="link" onClick={() => open(current, 'chat')}>给 Codex 留言</button>
       </div>}
     </div>
@@ -119,7 +125,7 @@ function Row({ item, selectAuthor, checked, toggle, full }: { item: WorkItem; se
         </div>
       </div>
     </div></td>
-    <td><div className="review-signals"><Pill item={item} /><ApprovalLine item={item} /></div></td>
+    <td><ReviewStatus item={item} /></td>
     {task ? <>
       <td className="task-repo">{project ? <span title={project.slug}><SourceIcon platform={project.platform} size={16} /><span className="repo-short">{project.slug.split('/').at(-1)}</span></span> : <button className="link" onClick={event => { event.stopPropagation(); open(item, 'chat') }}>选择仓库</button>}</td>
       <td className="priority-cell">{item.priority ? <span className={`priority p${item.priority}`}>P{item.priority}</span> : '—'}</td>
@@ -146,8 +152,9 @@ function selectionKey(item: WorkItem) {
   return JSON.stringify(reviewRequest(item))
 }
 
-function ReviewToolbar({ eligible, picked, choose, author, local }: {
+function ReviewToolbar({ eligible, picked, choose, author, local, approvalCount, selected, toggle }: {
   eligible: WorkItem[]; picked: WorkItem[]; choose: (items: WorkItem[]) => void; author?: WorkItem; local: boolean
+  approvalCount: number; selected: boolean; toggle: () => void
 }) {
   const { data, post, busy, notify } = useLive()
   const multiple = author && data.items.some(item => item.project !== author.project && reviewAuthorKey(item) === reviewAuthorKey(author))
@@ -158,7 +165,8 @@ function ReviewToolbar({ eligible, picked, choose, author, local }: {
     const skipped = result.skipped.length ? `，跳过 ${result.skipped.length} 项：${result.skipped[0].reason}` : ''
     notify(`已将 ${result.queued} 项加入评审队列${skipped}`, !!skipped)
   }
-  return <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(currentReview).length} choose={choose} review={review} busy={busy}>
+  return <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(currentReview).length} choose={choose} review={review} busy={busy}
+    quickFilter={<ApprovalFilter count={approvalCount} selected={selected} change={toggle} />}>
     {!local && (author && !multiple ? <AuthorReview item={author} /> : <AuthorSummary author={author} />)}
   </ReviewSelection>
 }
@@ -227,7 +235,8 @@ export function Dashboard() {
           </>}
         </Popup>
       </div></div>
-      {scope === 'review' && <ReviewToolbar eligible={eligible} picked={picked} choose={choose} author={selected} local={filter.person === 'local'} />}
+      {scope === 'review' && <ReviewToolbar eligible={eligible} picked={picked} choose={choose} author={selected} local={filter.person === 'local'}
+        approvalCount={visible.filter(needsApproval).length} selected={filter.approvals} toggle={() => update({ approvals: !filter.approvals })} />}
       <table className={`work-table ${tasks ? 'tasks' : scope === 'mine' ? 'mine' : 'reviews'}`}>
         <thead><tr><th>{tasks ? '任务' : scope === 'mine' ? 'Pull Request' : 'Pull Request / 本地变更'}</th><th>状态</th><th>{tasks ? '目标仓库' : '构建'}</th>
           <th>{tasks ? '优先级' : scope === 'mine' ? '批准人' : '创建人'}</th><th>{tasks ? 'PR / WT' : scope === 'review' ? '评论 / 建议' : '评论'}</th>

@@ -145,6 +145,38 @@ details[open] summary > svg { transform: rotate(90deg); }
 .rule-controls .icon-btn:hover { background: #fff1f4; color: var(--red); }
 .rule-target { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 15px 20px; color: var(--muted); font-size: 13px; }
 .rule-entry { display: flex; align-items: center; }
+.rule-dialog { width: min(510px, calc(100% - 28px)); }
+.rule-dialog .dialog-inside { max-height: inherit; }
+.rule-dialog .form-body { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
+.rule-dialog .form-actions { flex-shrink: 0; }
+.review-plan { display: grid; gap: 11px; min-width: 0; padding: 0; margin: 0; border: 0; flex: none; }
+.review-plan .platform-select button { height: 36px; font-size: 13px; }
+.review-dimensions { padding: 0 13px; border: 1px solid var(--line); border-radius: 10px; }
+.dimension-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(118px, 42%); gap: 8px; align-items: center; padding: 9px 0; }
+.dimension-row + .dimension-row { border-top: 1px solid var(--line); }
+.dimension-row label { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; }
+.dimension-row small { display: block; font-size: 11px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+.dimension-row input { flex: none; }
+.dimension-row select, .model-ids input { font-size: 12.5px; height: 34px; min-width: 0; }
+.model-ids summary { display: flex; gap: 5px; align-items: center; cursor: pointer; font-size: 12.5px; color: var(--brand-ink); }
+.model-ids[open] summary svg { transform: rotate(180deg); }
+.model-ids label { margin-top: 8px; display: grid; grid-template-columns: 108px minmax(0, 1fr); align-items: center; font-size: 12.5px; }
+.review-plan p { font-size: 12px; }
+.review-plan .error { margin-top: 0; }
+.model-test { display: flex; align-items: center; gap: 5px 10px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; }
+.model-test .link { font-size: 12.5px; }
+.model-errors { background: #fff6ef; padding: 9px 12px; border-radius: 8px; overflow-wrap: anywhere; }
+.model-errors p, .dimension-row .check-failed { color: #ab481d; }
+.rule-controls .edit-plan, .author-switch .edit-plan { gap: 4px; font-size: 12px; white-space: nowrap; }
+@media (max-width: 480px) {
+  .rule-dialog .form-body { gap: 14px; padding: 18px; }
+  .review-plan .platform-select button { font-size: 12px; gap: 5px; }
+  .dimension-row label { gap: 6px; font-size: 12.5px; }
+  .dimension-row select { padding-left: 7px; padding-right: 23px; }
+  .dimension-row .select-wrap > svg { right: 5px; }
+  .review-dimensions { padding: 0 9px; }
+  .rule-controls .edit-plan svg { display: none; }
+}
 .review-title { display: flex; align-items: center; gap: 10px; }
 .review-title .item-heading { flex: 1; min-width: 0; }
 .author-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }

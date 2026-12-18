@@ -15,6 +15,7 @@ import { promptFor, type Assistant } from '../server/codex'
 import type { ThreadReader } from '../server/conversations'
 import { initialize, type PlatformClient } from '../server/providers/api'
 import { needsApproval, noFindings, reviewAuthorKey, reviewRequest, reviewToken, type WorkItem } from '../shared/model'
+import { defaultPasses } from '../shared/review'
 import { answer, directory, feed, project, review, ruleFor } from './support'
 
 const mockProvider: PlatformClient = {
@@ -369,7 +370,28 @@ test('HTTP integration: local-only API, signed webhook wakeups, validation, snap
     assert.equal((await rule('github:taylor')).status, 200)
     assert.equal((await rule('github:jo', 'delete')).status, 200)
     assert.deepEqual(store.settings.reviewRules, [ruleFor(first)])
+    const target = { project: repo.id, author: reviewAuthorKey(first), action: 'configure' }
+    const beforeCheck = store.rows('run').length
+    assert.equal((await post('review-models/test', [])).status, 400)
+    assert.deepEqual(await (await post('review-models/test', defaultPasses)).json(), defaultPasses)
+    assert.equal(store.rows('run').length, beforeCheck)
+    for (const passes of [[], [defaultPasses[0], defaultPasses[0]], [{ ...defaultPasses[0], model: '--help' }],
+      [{ ...defaultPasses[0], reviewer: 'shell' }], [{ ...defaultPasses[0], focus: 'other' }], [{ ...defaultPasses[0], command: 'exec' }]]) {
+      assert.equal((await post('review-rules', { ...target, passes })).status, 400)
+    }
+    assert.equal((await post('review-rules', { ...target, passes: defaultPasses })).status, 200)
+    assert.equal((await rule('github:taylor', 'disable')).status, 200)
+    assert.deepEqual(store.settings.reviewRules[0], { ...ruleFor(first), enabled: false, passes: defaultPasses })
+    const custom = [{ ...defaultPasses[0], model: 'sample/custom-astra' }, defaultPasses[2]]
+    assert.equal((await post('review-rules', { ...target, passes: custom })).status, 200)
+    assert.equal(store.settings.reviewRules[0].enabled, false)
+    assert.equal((await rule('github:taylor')).status, 200)
+    assert.equal((await post('settings', { ...stale, interval: 80 })).status, 200)
+    assert.deepEqual(store.settings.reviewRules, [{ ...ruleFor(first), passes: custom }])
+    assert.equal((await post('review-rules', target)).status, 200)
+    assert.deepEqual(store.settings.reviewRules, [ruleFor(first)])
     assert.equal((await rule('github:taylor', 'delete')).status, 200)
+    assert.equal((await post('review-rules', target)).status, 409)
     assert.deepEqual(store.settings.reviewRules, [])
     assert.equal((await post('review-batch', [])).status, 400)
     assert.equal((await post('review-batch', Array(101).fill(reviewRequest(first)))).status, 400)
@@ -379,6 +401,43 @@ test('HTTP integration: local-only API, signed webhook wakeups, validation, snap
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
+})
+
+test('model checks use a disposable example without PR data, history, credentials or review side effects', async context => {
+  const gate = Promise.withResolvers<void>()
+  const calls: Parameters<Assistant>[0][] = []
+  const { service, store } = setup(context, async request => {
+    calls.push(request)
+    await gate.promise
+    if (request.pass?.reviewer === 'opus') throw new Error('model unavailable')
+    return answer()
+  })
+  const repo = project()
+  const item = review(repo, { title: 'private PR title' })
+  store.put('project', repo)
+  store.put('item', item)
+  store.message(item.session, 'user', 'private history')
+  const results = service.testModels(defaultPasses)
+  try {
+    assert.equal(calls.length, 3)
+    for (const request of calls) {
+      assert.equal(request.probe, true)
+      assert.equal(request.writable, false)
+      assert.equal(request.thread, undefined)
+      assert.ok(existsSync(request.cwd))
+      assert.doesNotMatch(promptFor(request), /private history|private PR title|example\/repository/)
+    }
+    await assert.rejects(service.testModels(defaultPasses), /检测在进行/)
+  } finally { gate.resolve() }
+  const checked = await results
+  assert.deepEqual(checked.slice(0, 2), defaultPasses.slice(0, 2))
+  assert.equal(checked[2].error, 'model unavailable')
+  assert.equal(existsSync(calls[0].cwd), false)
+  assert.deepEqual(store.settings.reviewRules, [])
+  assert.deepEqual(store.rows('item'), [item])
+  assert.equal(store.rows('run').length, 0)
+  assert.equal(store.rows('tree').length, 0)
+  assert.equal(store.messages().length, 1)
 })
 
 test('one-time review checks the revision, runs only once, and never subscribes to future updates', async context => {
@@ -469,6 +528,143 @@ test('a new remote commit gets a fresh review in the same clean worktree and Cod
   assert.equal(store.rows('tree').length, 1)
   assert.equal(store.rows('tree')[0].sha, next.head)
   assert.ok(needsApproval(store.get('item', pr.id)!))
+})
+
+test('a commit arriving between polls invalidates even a clean result and wakes an automatic review of the latest version', { timeout: 90000 }, async context => {
+  const entered = Promise.withResolvers<void>()
+  const calls: string[] = []
+  let next: WorkItem
+  const provider = { ...mockProvider,
+    async checkHead() { return next.head },
+    async sync(repo: Parameters<PlatformClient['sync']>[0]) { return feed(repo, [next]) },
+  }
+  const { service, store } = setup(context, async request => {
+    calls.push(request.item.head)
+    if (request.item.head === next.head) entered.resolve()
+    return answer({ summary: calls.length === 1 ? 'outdated clean result' : 'current clean result' })
+  }, provider)
+  const path = await sampleSource(store.home)
+  const repo = project({ path })
+  const initial = await localReview({ ...repo, platform: 'local' })
+  const first = review(repo, { head: initial.head, base: initial.base, myApproval: 'pending' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  await git(path, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'Update'])
+  next = { ...first, head: (await git(path, ['rev-parse', 'HEAD'])).trim() }
+  store.put('config', { ...store.settings, reviewRules: [ruleFor(first)] })
+  reconcile(store, [feed(repo, [first])])
+  service.worker.pump(); await service.worker.idle()
+  assert.equal(needsApproval(store.get('item', first.id)!), false)
+  assert.ok(!store.messages().some(message => message.text.includes('outdated clean result')))
+  await entered.promise
+  await service.worker.idle()
+  assert.deepEqual(calls, [first.head, next.head])
+  assert.equal(store.get('item', next.id)!.reviewed, reviewToken(next))
+  assert.equal(needsApproval(store.get('item', next.id)!), true)
+  assert.equal(store.rows('publication').length, 0)
+})
+
+test('enabled model panels resync the latest version, interrupt stale work, isolate threads and post one merged comment', async context => {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const calls: Parameters<Assistant>[0][] = []
+  const published: string[] = []
+  let remote: WorkItem
+  const provider = { ...mockProvider, async sync(repo: Parameters<PlatformClient['sync']>[0]) { return feed(repo, [remote]) },
+    async review(item: WorkItem, text: string) { assert.equal(item.head, remote.head); published.push(text) } }
+  const { service, store } = setup(context, async request => {
+    const pass = request.pass!
+    calls.push(request)
+    if (pass.reviewer !== 'opus') request.onThread(`thread-${pass.reviewer}`)
+    if (calls.length <= 3) {
+      if (calls.length === 3) entered.resolve()
+      await release.promise
+      return answer({ summary: 'stale output' })
+    }
+    return answer({ summary: 'checked', findings: [{ file: 'invite.mjs', line: 2, priority: 'P1', text: 'One shared issue' }] })
+  }, provider)
+  const path = await sampleSource(store.home)
+  const repo = project({ path, mode: 'comment' })
+  const initial = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  remote = review(repo, { head: initial.head, base: initial.base, myApproval: 'pending' })
+  reconcile(store, [feed(repo, [remote])])
+  store.message(remote.session, 'user', 'Not for model panel')
+  service.reviewRule({ project: repo.id, author: reviewAuthorKey(remote), action: 'enable', passes: defaultPasses })
+  await entered.promise
+  try {
+    assert.equal(store.get('item', remote.id)!.reviewReports?.filter(report => report.state === 'running').length, 3)
+    writeFileSync(join(path, 'update.txt'), 'second snapshot')
+    await git(path, ['add', 'update.txt'])
+    await git(path, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Updated'])
+    remote = { ...remote, head: (await git(path, ['rev-parse', 'HEAD'])).trim() }
+    await service.sync()
+    await service.sync()
+    assert.ok(calls.every(call => call.signal.aborted))
+    assert.equal(store.get('item', remote.id)!.reviewReports, undefined)
+    assert.equal(store.queued()!.head, remote.head)
+  } finally { release.resolve() }
+  await service.worker.idle()
+  const done = store.get('item', remote.id)!
+  assert.equal(done.state, 'done', done.note)
+  assert.equal(done.reviewed, reviewToken(remote))
+  assert.equal(done.findings?.length, 1)
+  assert.deepEqual(done.findings![0].reviewers, ['astra', 'neon', 'opus'])
+  assert.ok(!needsApproval(done))
+  assert.equal(published.length, 1)
+  assert.equal(published[0].split('One shared issue').length, 2)
+  assert.doesNotMatch(published[0], /stale output/)
+  assert.doesNotMatch(published[0], /Astra|Gemini|Opus/)
+  assert.equal(store.rows('tree').length, 1)
+  assert.deepEqual(calls.slice(3).map(call => call.thread), ['thread-astra', 'thread-neon', undefined])
+  assert.ok(calls.every(call => !call.writable && call.history.length === 0))
+  assert.equal(store.threadFor(remote.session, repo.id, false), undefined)
+  remote = { ...remote, title: 'Renamed', checks: [{ name: 'CI', status: 'passed' }], updated: 800 }
+  await settle(service)
+  assert.deepEqual(store.get('item', remote.id)!.reviewReports, done.reviewReports)
+  assert.deepEqual(store.rows('run').map(job => job.state), ['superseded', 'done'])
+  assert.equal(calls.length, 6)
+})
+
+test('partial model failures are visible, never publish or approve, and a clean retry unlocks the manual shortcut', async context => {
+  let fail = true
+  let checks = 0
+  let posts = 0
+  const provider = { ...mockProvider, async review() { posts++ } }
+  const { service, store } = setup(context, async request => {
+    checks++
+    if (fail && request.pass?.reviewer === 'opus') throw new Error('model unavailable')
+    return answer({ findings: fail ? [{ file: 'invite.mjs', line: 1, text: 'Unpublished', priority: 'P2' }] : [] })
+  }, provider)
+  const path = await sampleSource(store.home)
+  const repo = project({ path, mode: 'comment' })
+  const initial = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  const pr = review(repo, { head: initial.head, base: initial.base, myApproval: 'pending' })
+  store.put('config', { ...store.settings, reviewRules: [{ ...ruleFor(pr), passes: defaultPasses }] })
+  const sync = () => reconcile(store, [feed(repo, [pr])])
+  sync()
+  service.worker.pump(); await service.worker.idle()
+  sync()
+  const partial = store.get('item', pr.id)!
+  assert.equal(partial.state, 'failed', partial.note)
+  assert.equal(partial.reviewed, undefined)
+  assert.equal(partial.reviewReports?.[2].summary, 'model unavailable')
+  assert.equal(partial.findings?.length, 1)
+  assert.equal(needsApproval(partial), false)
+  assert.equal(store.queued(), undefined)
+  await assert.rejects(service.approvals.prepare({ item: pr.id, head: pr.head }), /已完成/)
+  fail = false
+  service.worker.retry(partial.lastJob!)
+  await service.worker.idle()
+  sync()
+  const clean = store.get('item', pr.id)!
+  assert.equal(clean.state, 'done', clean.note)
+  assert.equal(clean.reviewReports?.filter(report => report.state === 'done').length, 3)
+  assert.equal(needsApproval(clean), true)
+  assert.equal(clean.myApproval, 'pending')
+  assert.equal(checks, 6)
+  assert.equal(posts, 0)
+  assert.equal(store.rows('publication').length, 0)
 })
 
 test('disabling an author interrupts that review, removes pending automatic work and lets explicit requests finish', async context => {

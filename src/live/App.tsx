@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Bell, Bot, Check, ChevronDown, CircleAlert, ClipboardPlus, FolderGit2, History, LayoutGrid, Menu, MonitorCheck, RefreshCw, Workflow, X } from 'lucide-react'
-import type { Snapshot, WorkItem } from '../../shared/model'
+import { canComment, needsApproval, type ApprovalPrompt, type Snapshot, type WorkItem } from '../../shared/model'
 import { Popup } from '../ui'
 import { active, activeItem, errorMessage, LiveContext, request, useLive, type Overlay, type Page, type Scope, type Tab } from './client'
 import { Dashboard } from './Dashboard'
@@ -32,6 +32,7 @@ function Header({ page }: { page: Page }) {
         {close => <>
           <div className="menu-heading"><strong>工作服务</strong><span className="demo-badge">{active(data).length} 项排队或执行中</span></div>
           <div className="menu-info">Codex CLI<span>{diagnostics.codex.replace('codex-cli ', '')}</span></div>
+          <div className="menu-info">Claude Code<span>{diagnostics.claude?.replace(' (Claude Code)', '') || '未检测'}</span></div>
           <div className="menu-info">Git<span>{diagnostics.git.replace('git version ', '')}</span></div>
           <p className="break-any">{diagnostics.database}</p><hr />
           <button onClick={() => { close(); show({ kind: 'task' }) }}><ClipboardPlus size={16} />新建本地任务</button>
@@ -162,8 +163,17 @@ export default function LiveApp() {
   const visible = data.items.filter(entry => activeItem(data, entry))
   const scope = choice ?? (visible.some(entry => entry.kind === 'mine') ? 'mine' : visible.some(entry => entry.kind === 'review') ? 'review' : visible.length ? 'tasks' : 'mine')
   const open = (target: WorkItem, tab = initialTab(target)) => show({ kind: 'details', id: target.id, tab })
+  async function previewApproval(target: WorkItem) {
+    if (!needsApproval(target) || pending.current) return
+    const project = data?.projects.find(entry => entry.id === target.project)
+    if (!project?.enabled || !canComment(project.mode)) return open(target, 'approval')
+    const preview = { kind: 'details', id: target.id, tab: 'approval', approval: 'checking' } as const
+    show(preview)
+    const approval = await post<ApprovalPrompt>('approval/prepare', { item: target.id, head: target.head })
+    setOverlay(current => current === preview ? { ...preview, approval: approval ?? undefined } : current)
+  }
   const tell = async (target: WorkItem, text: string, intent: 'ask' | 'answer' | 'suggest') => !!await post('message', { item: target.id, text, intent, nonce: crypto.randomUUID() }, '已加入本地 Codex 队列')
-  return <LiveContext.Provider value={{ data, time, scope, setScope: setChoice, show, go, open, busy, post, tell, notify }}>
+  return <LiveContext.Provider value={{ data, time, scope, setScope: setChoice, show, go, open, previewApproval, busy, post, tell, notify }}>
     <div className="live-app">
       <Header page={page} />
       {offline && <div className="offline-note" role="status">本地服务已断开，显示上次刷新时的数据。正在尝试重连…</div>}
@@ -171,7 +181,7 @@ export default function LiveApp() {
       {page === 'rules' && <Automation />}
       {page === 'repos' && <Repositories />}
       <footer className="container footer"><span>本地服务</span>同步间隔 {data.settings.interval} 秒 · {data.projects.filter(project => project.enabled).length} 个项目已启用</footer>
-      {overlay?.kind === 'details' && item && <Details key={item.id} item={item} tab={overlay.tab} />}
+      {overlay?.kind === 'details' && item && <Details key={item.id} item={item} tab={overlay.tab} approval={overlay.approval} />}
       {overlay?.kind === 'project' && <ProjectDialog project={overlay.project} />}
       {overlay?.kind === 'credentials' && <Credentials />}
       {overlay?.kind === 'task' && <TaskDialog />}

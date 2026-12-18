@@ -1,3 +1,5 @@
+import type { Reviewer, ReviewPass, ReviewReport } from './review'
+
 export type Platform = 'local' | 'github' | 'azure'
 export type Mode = 'review' | 'comment' | 'edit' | 'publish'
 export type Verification = 'none' | 'node' | 'npm' | 'pytest' | 'dotnet'
@@ -11,17 +13,20 @@ export interface ReviewRule {
   project: string
   author: string
   enabled: boolean
+  passes?: ReviewPass[]
 }
 
-export type ReviewRuleAction = 'enable' | 'disable' | 'delete'
+export type ReviewRuleAction = 'enable' | 'disable' | 'delete' | 'configure'
 
-export function updateReviewRules(rules: ReviewRule[], project: string, author: string, action: ReviewRuleAction) {
+export function updateReviewRules(rules: ReviewRule[], project: string, author: string, action: ReviewRuleAction, passes?: ReviewPass[]) {
   const index = rules.findIndex(rule => rule.project === project && rule.author === author)
-  if (index < 0) return action === 'enable' ? [...rules, { project, author, enabled: true }] : rules
+  if (index < 0) return action === 'enable' ? [...rules, { project, author, enabled: true, passes }] : rules
   if (action === 'delete') return rules.filter((_, position) => position !== index)
-  const enabled = action === 'enable'
-  if (rules[index].enabled === enabled) return rules
-  return rules.map((rule, position) => position === index ? { ...rule, enabled } : rule)
+  const existing = rules[index]
+  const enabled = action === 'configure' ? existing.enabled : action === 'enable'
+  const plan = action === 'configure' || action === 'enable' && passes ? passes : existing.passes
+  if (existing.enabled === enabled && JSON.stringify(existing.passes) === JSON.stringify(plan)) return rules
+  return rules.map((rule, position) => position === index ? { ...rule, enabled, passes: plan } : rule)
 }
 
 export interface Settings {
@@ -90,6 +95,7 @@ export interface Finding {
   line: number
   priority: 'P1' | 'P2' | 'P3'
   text: string
+  reviewers?: Reviewer[]
 }
 
 export interface WorkItem {
@@ -134,6 +140,8 @@ export interface WorkItem {
   question?: string
   choices?: string[]
   reviewed?: string
+  reviewRound?: number
+  reviewReports?: ReviewReport[]
   summary?: string
   findings?: Finding[]
   lastJob?: string
@@ -211,6 +219,7 @@ export interface Checkout {
 
 export interface Diagnostics {
   codex: string
+  claude?: string
   git: string
   database: string
   githubHook: boolean
@@ -247,7 +256,7 @@ export function buildStatus(checks: Check[]): Build {
 }
 
 export function reviewToken(item: WorkItem) {
-  return item.reviewToken ?? `${item.head}:${item.target}`
+  return item.platform === 'local' && item.reviewToken ? item.reviewToken : `${item.head}:${item.target}`
 }
 
 export function reviewAuthorKey(item: WorkItem) {
@@ -256,11 +265,14 @@ export function reviewAuthorKey(item: WorkItem) {
   return account && account !== 'unknown' ? `${item.platform}:${account}` : ''
 }
 
+export function activeReviewRule(item: WorkItem, settings: Settings) {
+  const author = reviewAuthorKey(item)
+  return author ? settings.reviewRules.find(rule => rule.enabled && rule.project === item.project && rule.author === author) : undefined
+}
+
 export function autoReviews(item: WorkItem, settings: Settings) {
   if (item.kind !== 'review') return false
-  if (item.platform === 'local') return settings.autoReviewLocal
-  const author = reviewAuthorKey(item)
-  return !!author && settings.reviewRules.some(rule => rule.enabled && rule.project === item.project && rule.author === author)
+  return item.platform === 'local' ? settings.autoReviewLocal : !!activeReviewRule(item, settings)
 }
 
 export function reviewBlocker(item: WorkItem) {
@@ -290,21 +302,23 @@ export interface ReviewBatchResult {
 
 export function currentReview(item: WorkItem) {
   return item.kind === 'review' && !item.draft && !item.closed && !item.question && item.state === 'done' &&
-    item.reviewed === reviewToken(item) && Array.isArray(item.findings)
+    item.reviewed === reviewToken(item) && Array.isArray(item.findings) &&
+    (!item.reviewReports || item.reviewReports.length > 0 && item.reviewReports.every(report => report.state === 'done'))
 }
 
 export function noFindings(item: WorkItem) {
-  return currentReview(item) && item.findings?.length === 0
+  return currentReview(item) && item.findings?.length === 0 && !item.reviewReports?.some(report => report.count > 0)
 }
 
 export function needsApproval(item: WorkItem) {
-  return noFindings(item) && item.platform !== 'local' && item.myApproval !== 'approved' && item.myApproval !== 'unknown'
+  return noFindings(item) && item.platform !== 'local' && (item.myApproval === 'pending' || item.myApproval === 'previous' || item.myApproval === 'changes')
 }
 
 export interface ApprovalPrompt {
   ticket: string
   item: string
   head: string
+  job?: string
   actor: string
   expires: number
 }

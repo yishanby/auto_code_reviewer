@@ -104,7 +104,7 @@ export function ProjectDialog({ project }: { project?: Project }) {
           {form.mode === 'publish' && <p className="error">允许自动发布评审、回复评论、提交并推送修复、创建 PR。不自动批准或合并。{form.test === 'none' && '必须选择项目测试。'}</p>}
           <label>输入「{slug || '仓库标识'}」确认授权<input name="confirm" value={confirm} disabled={!slug} aria-invalid={attempted && !!slug && unconfirmed} placeholder={slug || '请先填写仓库'} autoComplete="off" onChange={event => setConfirm(event.target.value)} /></label>
           {attempted && slug && issue && <span className="error" role="alert">{issue}</span>}
-        </div> : <p className="form-note"><LockKeyhole size={15} />评审时调用本地 Codex CLI，相关代码会交给其配置的模型。只读模式不推送或发布评论。</p>}
+        </div> : <p className="form-note"><LockKeyhole size={15} />评审会通过本机 CLI 将相关代码交给所选模型，默认使用 Codex。只读模式不推送或发布评论。</p>}
       </div>
       <div className="form-actions"><button className="btn" type="button" onClick={() => show(null)}>取消</button><button className="btn primary" disabled={busy}>{busy ? '正在保存…' : project ? '保存设置' : '添加并同步'}</button></div>
     </form>

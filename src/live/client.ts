@@ -1,10 +1,11 @@
 import { createContext, useContext } from 'react'
-import type { Project, Snapshot, WorkItem } from '../../shared/model'
+import type { ApprovalPrompt, Project, Snapshot, WorkItem } from '../../shared/model'
 
 export type Page = 'desk' | 'rules' | 'repos'
 export type Scope = 'mine' | 'review' | 'tasks'
 export type Tab = 'summary' | 'comments' | 'checks' | 'approval' | 'chat' | 'changes'
-export type Overlay = { kind: 'details'; id: string; tab: Tab } | { kind: 'project'; project?: Project }
+export type ApprovalPreview = ApprovalPrompt | 'checking'
+export type Overlay = { kind: 'details'; id: string; tab: Tab; approval?: ApprovalPreview } | { kind: 'project'; project?: Project }
   | { kind: 'history' | 'activity' | 'trees' | 'task' | 'credentials' } | null
 
 interface LiveController {
@@ -16,6 +17,7 @@ interface LiveController {
   busy: boolean
   show: (next: Overlay) => void
   open: (item: WorkItem, tab?: Tab) => void
+  previewApproval: (item: WorkItem) => void
   post: <Result = { ok: boolean }>(endpoint: string, input?: unknown, success?: string) => Promise<Result | null>
   tell: (item: WorkItem, text: string, intent: 'answer' | 'suggest' | 'ask') => Promise<boolean>
   notify: (text: string, error?: boolean) => void

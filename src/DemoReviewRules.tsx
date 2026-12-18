@@ -1,4 +1,5 @@
 import { updateReviewRules, type ReviewRuleAction } from '../shared/model'
+import type { ReviewPass } from '../shared/review'
 import { useApp } from './context'
 import { activityFor, creators, identityFor, mine, people, replacePr, repoKey, reviewDecision, type PullRequest } from './domain'
 import { AddReviewRule, ReviewRules } from './ReviewRules'
@@ -14,10 +15,11 @@ function useDemoRules() {
         .map(author => ({ value: author, label: people[author].name })),
     }
   })
-  function change(project: string, author: string, action: ReviewRuleAction) {
+  function change(project: string, author: string, action: ReviewRuleAction, passes?: ReviewPass[]) {
     setState(previous => {
-      const rules = { ...previous.rules, reviewRules: updateReviewRules(previous.rules.reviewRules, project, author, action) }
+      const rules = { ...previous.rules, reviewRules: updateReviewRules(previous.rules.reviewRules, project, author, action, passes) }
       let next = { ...previous, rules }
+      if (action === 'configure') return next
       for (const pr of previous.prs) {
         if (repoKey(pr) !== project || pr.author !== author || pr.draft || mine(pr)) continue
         if (action === 'enable' ? pr.review && pr.review.phase !== 'skipped' : !pr.review?.automatic || pr.review.phase !== 'running') continue

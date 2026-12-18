@@ -1,4 +1,5 @@
-import { canComment, canEdit, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
+import { activeReviewRule, canComment, canEdit, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
+import { reviewerName, type ReviewPass, type ReviewReport } from '../shared/review'
 import type { Assistant, AssistantOutput } from './codex'
 import { Conversations, verifyLinkedTree } from './conversations'
 import { changedFiles, changesDigest, compare, fetchCommit, inspectTree, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
@@ -6,6 +7,7 @@ import type { ClientFactory } from './providers'
 import { initialize, prId } from './providers/api'
 import { assertHead, once, publishTree } from './publish'
 import { commentToken, discussionToken, newComments, skipReason } from './reconcile'
+import { reviewPanel } from './review'
 import { identity } from './auth'
 import { Store } from './store'
 import { hash, InputError, messageOf } from './system'
@@ -18,7 +20,8 @@ function branchFor(item: WorkItem, project: Project) {
 }
 
 function reviewBody(output: AssistantOutput) {
-  return ['[ReviewFlow] 代码评审', output.summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
+  const summary = output.findings.some(finding => finding.reviewers) ? `汇总 ${output.findings.length} 条评审建议` : output.summary
+  return ['[ReviewFlow] 代码评审', summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
 }
 
 function decisionsFor(comments: Comment[], result: AssistantOutput) {
@@ -36,7 +39,7 @@ export class Worker {
   private active?: { job: string; controller: AbortController }
   private draining?: Promise<void>
   private stopping = false
-  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations = new Conversations(store)) {}
+  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations: Conversations, private readonly refresh: () => void) {}
 
   pump() {
     if (this.stopping || this.draining) return
@@ -68,7 +71,8 @@ export class Worker {
     for (const job of this.store.rows('run')) {
       if (job.kind !== 'review' || job.automatic === false || !['running', 'queued'].includes(job.state)) continue
       const item = this.store.get('item', job.item)
-      const reason = item?.kind === 'review' ? skipReason(item, settings) : '工作项已变化'
+      const reason = item?.kind === 'review' && (job.state === 'queued' || item.lastJob === job.id) && item.head === job.head
+        ? skipReason(item, settings) : '工作项或代码版本已更新'
       if (!reason) continue
       if (this.active?.job === job.id) this.active.controller.abort(new Superseded(reason))
       else this.finish(job, 'superseded', reason, { state: 'ignored' })
@@ -118,6 +122,9 @@ export class Worker {
     }
     const settings = this.store.settings
     const deferred = job.kind === 'answer' ? item.comments.filter(comment => comment.deferred && comment.incoming && !comment.resolved) : []
+    const reviewing = job.kind === 'review' || job.kind === 'answer' && item.kind === 'review'
+    const passes = reviewing ? activeReviewRule(item, settings)?.passes : undefined
+    let reports: ReviewReport[] | undefined
     const validation = job.kind === 'validate' || deferred.length > 0
     const validating = deferred.length ? deferred : validation ? newComments(item).slice(0, 20) : []
     const writable = canEdit(project.mode) && item.kind !== 'review' && !item.fork && !item.draft
@@ -128,7 +135,7 @@ export class Worker {
       const current = this.store.get('item', item.id)
       const target = this.store.get('project', project.id)
       if (!current || current.closed || current.kind !== item.kind || !target?.enabled || !this.store.get('project', item.origin)?.enabled || current.head !== item.head || current.draft !== item.draft || current.project !== item.project ||
-        reviewToken(current) !== reviewToken(item) || target.mode !== project.mode || target.identity !== project.identity || target.path !== project.path || target.test !== project.test) {
+        reviewToken(current) !== reviewToken(item) || current.reviewRound !== item.reviewRound || target.mode !== project.mode || target.identity !== project.identity || target.path !== project.path || target.test !== project.test) {
         throw new Superseded('工作项或权限已变化，已停止旧任务。')
       }
       const rules = this.store.settings
@@ -151,10 +158,11 @@ export class Worker {
       active = { ...active, stage: name }
       this.store.put('run', active)
       const latest = this.store.get('item', item.id)
-      if (latest?.lastJob === active.id && !latest.closed) this.store.put('item', { ...latest, note: name })
+      if (latest?.lastJob === active.id && !latest.closed) this.store.put('item', { ...latest, note: name, ...(reports && { reviewReports: reports }) })
     }
     this.store.put('run', active)
-    this.store.put('item', { ...item, lastJob: job.id, state: 'running', note: active.stage })
+    this.store.put('item', { ...item, lastJob: job.id, state: 'running', note: active.stage,
+      ...(reviewing && { reviewed: undefined, summary: undefined, findings: undefined, reviewReports: undefined }) })
     let tree: Checkout | undefined
     let ownedChanges = false
     try {
@@ -208,16 +216,27 @@ export class Worker {
         if (original) await verifyLinkedTree(project, item, original.cwd)
         const before = !canWrite && tree ? await changesDigest(tree) : undefined
         assertCurrent()
-        stage(`Codex · ${jobNames[kind]}${original ? ' · 原开发会话' : ''}`)
-        const output = await this.assistant({
-          item, cwd, kind, writable: canWrite, instruction, comments, patch, signal,
-          history: this.store.messages(item.session, 12), thread: original?.thread ?? this.store.threadFor(item.session, project.id, canWrite),
-          onStage: stage, onThread: thread => {
-            if (!original) this.store.rememberThread(item.session, project.id, canWrite, thread)
-            active = { ...active, thread }
-            this.store.put('run', active)
-          },
-        })
+        const invoke = (pass?: ReviewPass) => {
+          const session = pass ? `${item.session}:review:${hash(JSON.stringify([pass.reviewer, pass.model, pass.focus]))}` : item.session
+          return this.assistant({
+            item, cwd, kind, writable: canWrite, instruction, comments, patch, signal, pass,
+            history: pass ? [] : this.store.messages(item.session, 12),
+            thread: pass?.reviewer === 'opus' ? undefined : original?.thread ?? this.store.threadFor(session, project.id, canWrite),
+            onStage: name => { if (!pass) stage(name) }, onThread: thread => {
+              if (signal.aborted || pass?.reviewer === 'opus') return
+              if (!original) this.store.rememberThread(session, project.id, canWrite, thread)
+              if (pass) return
+              active = { ...active, thread }
+              this.store.put('run', active)
+            },
+          })
+        }
+        if (!passes) stage(`Codex · ${jobNames[kind]}${original ? ' · 原开发会话' : ''}`)
+        const output = passes ? await reviewPanel(passes, invoke, progress => {
+          reports = progress
+          const pending = progress.filter(report => report.state === 'running')
+          stage(pending.length ? `评审 ${progress.length - pending.length}/${progress.length} · ${pending.map(reviewerName).join('、')}` : '正在汇总评审结果')
+        }) : await invoke()
         assertCurrent()
         if (original) {
           await verifyLinkedTree(project, item, original.cwd)
@@ -239,20 +258,32 @@ export class Worker {
         reply([result.summary, question].filter(Boolean).join('\n\n'))
         this.finish(job, 'done', '等待你回答', { ...stats, ...extra, state: 'waiting', question, choices: result.choices, summary: result.summary })
       }
-      if (job.kind === 'review' || job.kind === 'answer' && item.kind === 'review') {
+      if (reviewing) {
         const result = await ask('review', false, job.input)
         assertCurrent()
-        if (result.question) return wait(result)
-        reply([result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n'))
-        if (commenting && result.findings.length) {
+        const failures = reports?.filter(report => report.state === 'failed')
+        if (failures?.length) {
+          const reason = `${failures.map(reviewerName).join('、')} 评审失败，未发布或生成待批准标识。${failures[0].summary}`
+          return this.finish(job, 'failed', reason, { ...stats, reviewReports: reports, findings: result.findings })
+        }
+        const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined
+        if (client) {
           stage('核对 PR 最新提交')
-          const client = this.clientFor(project, settings)
-          await assertHead(client, item)
+          try { await assertHead(client, item) } catch (error) {
+            assertCurrent()
+            this.refresh()
+            throw error
+          }
           assertCurrent()
+        }
+        if (result.question) return wait(result, { reviewReports: reports, findings: result.findings })
+        reply([result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n'))
+        if (client && commenting && result.findings.length) {
           await once(this.store, `review:${item.id}:${reviewToken(item)}`, marker => client.review(item, `${reviewBody(result)}\n\n${marker}`))
+          assertCurrent()
         }
         this.finish(job, 'done', result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings', {
-          ...stats, findings: result.findings, reviewed: reviewToken(item), summary: result.summary,
+          ...stats, findings: result.findings, reviewed: reviewToken(item), summary: result.summary, reviewReports: reports,
         })
         return
       }

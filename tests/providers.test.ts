@@ -69,7 +69,7 @@ test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals
       const row = { number: 128, title: 'Issue', html_url: 'https://github.com/example/repository/issues/128', updated_at: ghPull.updatedAt, user: githubUser }
       return [row, { ...row, number: 400, pull_request: {} }]
     }
-    if (path.endsWith('/pulls/314')) return { state: 'open', head: { sha } }
+    if (path.endsWith('/pulls/314')) return { state: 'open', head: { sha }, base: { ref: ghPull.baseRefName } }
     writes.push({ path, body: data })
     return { number: 401, html_url: 'https://github.com/example/repository/pull/401' }
   }
@@ -89,6 +89,7 @@ test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals
   assert.equal(feed.tasks.length, 1)
   assert.equal(feed.tasks[0].linked, mine.id)
   assert.equal(await client.checkHead(mine), sha)
+  await assert.rejects(client.checkHead({ ...mine, target: 'other' }), /目标分支/)
   assert.equal(writes.length, 0)
   await client.reply(mine, inline, 'reply')
   await client.review(other, 'findings')
@@ -153,6 +154,7 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   assert.equal(item.source, 'feat/action')
   assert.equal(item.head, sha)
   assert.equal(await client.checkHead(item), sha)
+  await assert.rejects(client.checkHead({ ...item, target: 'other' }), /目标分支/)
   assert.deepEqual(item.approvals, ['Taylor'])
   assert.equal(buildStatus(item.checks), 'failed')
   assert.equal(item.checks.length, 2)

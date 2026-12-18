@@ -65,7 +65,7 @@ export function description(value: string | null | undefined) {
   return clean(value || '').slice(0, 24000)
 }
 
-export function initialize(id: string, project: Project, kind: WorkItem['kind'], number: number): WorkItem {
+export function initialize(id: string, project: Pick<Project, 'id' | 'platform' | 'branch'>, kind: WorkItem['kind'], number: number): WorkItem {
   return {
     id, kind, number, session: id, platform: project.platform, project: project.id, origin: project.id,
     title: '', author: '', description: '', source: '', target: project.branch || 'main', head: '', base: '', updated: 0,

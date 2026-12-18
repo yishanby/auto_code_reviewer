@@ -1,5 +1,6 @@
 import type { LocalWorkspace } from './local'
 import type { ReviewRule } from '../shared/model'
+import type { ReviewPass } from '../shared/review'
 
 export type Provider = 'GitHub' | 'Azure DevOps'
 export type Build = 'passed' | 'failed' | 'running' | 'none'
@@ -41,6 +42,7 @@ export interface Thread {
 
 export interface Review {
   automatic?: boolean
+  passes?: ReviewPass[]
   phase: Phase
   elapsed: number
   duration: number
@@ -305,16 +307,19 @@ export function timeAgo(time: number, now: number) {
   return `${Math.floor(minutes / 1440)} 天前`
 }
 
-export function newReview(phase: Phase, now: number, reason: string): Review {
-  return { phase, elapsed: 0, duration: 22000, started: now, reason }
+export function newReview(phase: Phase, now: number, reason: string, passes?: ReviewPass[]): Review {
+  return { phase, elapsed: 0, duration: 22000, started: now, reason, passes }
+}
+
+export function demoReviewRule(pr: PullRequest, rules: Rules) {
+  return mine(pr) ? undefined : rules.reviewRules.find(rule => rule.enabled && rule.project === repoKey(pr) && rule.author === pr.author)
 }
 
 export function reviewDecision(pr: PullRequest, rules: Rules, now: number): Review {
   if (pr.draft) return newReview('skipped', now, '草稿 PR，转为可评审后再检查')
-  if (mine(pr) || !rules.reviewRules.some(rule => rule.enabled && rule.project === repoKey(pr) && rule.author === pr.author)) {
-    return newReview('skipped', now, '该仓库未开启此作者的自动评审')
-  }
-  return { ...newReview('running', now, '检测到新的代码变更，符合自动评审规则'), automatic: true }
+  const rule = demoReviewRule(pr, rules)
+  if (!rule) return newReview('skipped', now, '该仓库未开启此作者的自动评审')
+  return { ...newReview('running', now, '检测到新的代码变更，符合自动评审规则', rule.passes), automatic: true }
 }
 
 export function autoAction(thread: Thread, rules: Rules, access?: Access) {

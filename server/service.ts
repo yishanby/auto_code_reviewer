@@ -1,8 +1,11 @@
 import { basename, relative } from 'node:path'
 import { z } from 'zod'
 import { repositorySlug } from '../shared/repository'
+import { planIssue, reviewers, reviewFocus } from '../shared/review'
 import { canEdit, isWork, manualReviewReason, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type WorkItem } from '../shared/model'
-import { codexProgram, localCodex, type Assistant } from './codex'
+import { codexProgram, type Assistant } from './codex'
+import { claudeProgram } from './claude'
+import { checkReviewModels, localAssistant } from './review'
 import { Conversations, type ThreadReader } from './conversations'
 import { validIdentity } from './auth'
 import { ManualApprovals } from './approvals'
@@ -20,10 +23,17 @@ const ghRef = z.union([z.literal('gh'), tokenRef])
 const adoRef = z.union([z.literal('az'), tokenRef])
 const short = z.string().trim().max(240)
 const ruleTarget = z.object({ project: short.min(1), author: short.min(1) }).strict()
+const reviewPasses = z.array(z.object({
+  reviewer: z.enum(Object.keys(reviewers) as (keyof typeof reviewers)[]), model: z.string().trim().max(120),
+  focus: z.enum(Object.keys(reviewFocus) as (keyof typeof reviewFocus)[]),
+}).strict()).max(3).superRefine((passes, ctx) => {
+  const message = planIssue(passes)
+  if (message) ctx.addIssue({ code: 'custom', message })
+}).optional()
 const reviewSchema = z.object({ item: short.min(1), token: z.string().min(1).max(600), previous: z.string().max(64).default('') }).strict()
 const settingsSchema = z.object({
   root: z.string().trim().min(1).max(900), interval: z.number().int().min(30).max(86400),
-  reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean() })).max(300), autoReviewLocal: z.boolean(),
+  reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean(), passes: reviewPasses })).max(300), autoReviewLocal: z.boolean(),
   autoValidate: z.boolean(), autoFix: z.boolean(), autoReply: z.boolean(),
   pullTasks: z.boolean(), pullIssues: z.boolean(), autoImplement: z.boolean(),
   routes: z.record(z.string().min(1).max(400), z.string().max(100)), githubIdentity: ghRef, azureIdentity: adoRef,
@@ -46,15 +56,16 @@ export class Service {
   private stopped = false
   private poll?: NodeJS.Timeout
   private hookTimer?: NodeJS.Timeout
+  private modelCheck?: { controller: AbortController; result: ReturnType<typeof checkReviewModels> }
   private cleaning = false
   diagnostics: Diagnostics
 
   constructor(readonly store: Store, readonly factory: ClientFactory = clientFor, assistant?: Assistant, threads?: ThreadReader) {
     this.conversations = new Conversations(store, threads)
-    this.worker = new Worker(store, assistant ?? localCodex(store.home), factory, this.conversations)
+    this.worker = new Worker(store, assistant ?? localAssistant(store.home), factory, this.conversations, () => this.wake())
     this.approvals = new ManualApprovals(store)
     this.diagnostics = {
-      codex: '检测中', git: '检测中', database: store.location, syncing: [],
+      codex: '检测中', claude: '检测中', git: '检测中', database: store.location, syncing: [],
       githubHook: !!process.env.REVIEWFLOW_GITHUB_WEBHOOK_SECRET, azureHook: !!process.env.REVIEWFLOW_ADO_WEBHOOK_SECRET,
       identities: Object.keys(process.env).filter(key => credentialPattern.test(key) && process.env[key]),
     }
@@ -64,7 +75,7 @@ export class Service {
     this.store.recover()
     this.worker.enforceReviewRules()
     const info = (program: string) => run(program, ['--version'], { timeout: 10000 }).then(value => value.trim().slice(0, 100), () => '不可用')
-    ;[this.diagnostics.git, this.diagnostics.codex] = await Promise.all([info('git'), info(codexProgram())])
+    ;[this.diagnostics.git, this.diagnostics.codex, this.diagnostics.claude] = await Promise.all([info('git'), info(codexProgram()), info(claudeProgram())])
     this.store.version++
     this.poll = setInterval(() => {
       if (!this.syncPromise && Date.now() >= (this.diagnostics.nextSync || 0)) this.sync()
@@ -77,6 +88,8 @@ export class Service {
     this.stopped = true
     clearInterval(this.poll)
     clearTimeout(this.hookTimer)
+    this.modelCheck?.controller.abort()
+    await this.modelCheck?.result.catch(() => {})
     await this.worker.stop()
     await this.syncPromise
   }
@@ -125,6 +138,7 @@ export class Service {
     if (this.stopped || JSON.stringify(settings) !== JSON.stringify(this.store.settings)) return
     const stable = feeds.filter(feed => JSON.stringify(this.store.get('project', feed.project.id)) === JSON.stringify(projects.find(project => project.id === feed.project.id)))
     reconcile(this.store, stable)
+    this.worker.enforceReviewRules()
   }
 
   settings(value: unknown) {
@@ -145,10 +159,21 @@ export class Service {
     this.sync()
   }
 
+  async testModels(value: unknown) {
+    if (this.modelCheck || this.stopped) throw new InputError('已有模型检测在进行，请稍后重试。', 409)
+    const passes = reviewPasses.unwrap().parse(value)
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(70000)])
+    const result = checkReviewModels(this.worker.assistant, passes, signal)
+    this.modelCheck = { controller, result }
+    try { return await result } finally { this.modelCheck = undefined }
+  }
+
   reviewRule(value: unknown) {
-    const { project, author, action } = ruleTarget.extend({ action: z.enum(['enable', 'disable', 'delete']) }).parse(value)
+    const { project, author, action, passes } = ruleTarget.extend({ action: z.enum(['enable', 'disable', 'delete', 'configure']), passes: reviewPasses }).parse(value)
     const settings = this.store.settings
-    const reviewRules = updateReviewRules(settings.reviewRules, project, author, action)
+    if (action === 'configure' && !settings.reviewRules.some(rule => rule.project === project && rule.author === author)) throw new InputError('该评审规则已删除。', 409)
+    const reviewRules = updateReviewRules(settings.reviewRules, project, author, action, passes)
     if (reviewRules === settings.reviewRules) return
     if (action === 'enable') {
       const repo = this.store.get('project', project)

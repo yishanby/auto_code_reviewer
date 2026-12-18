@@ -164,9 +164,10 @@ export function github(project: Project, settings: Settings, api: Transport = tr
       return { project: result, prs, tasks, tasksRead, warning }
     },
     async checkHead(item) {
-      const remote = z.object({ state: z.string(), draft: z.boolean().optional(), head: z.object({ sha: z.string(), ref: optional }), user: author }).parse(await api(`${root}/pulls/${item.number}`))
+      const remote = z.object({ state: z.string(), draft: z.boolean().optional(), head: z.object({ sha: z.string(), ref: optional }), base: z.object({ ref: z.string() }), user: author }).parse(await api(`${root}/pulls/${item.number}`))
       if (remote.state !== 'open' || remote.draft) throw new Error('PR 已关闭或转为草稿。')
       if (remote.head.ref && remote.head.ref !== item.source) throw new Error('PR 源分支已经变化。')
+      if (remote.base.ref !== item.target) throw new Error('PR 目标分支已经变化。')
       if (item.kind === 'mine' && remote.user && remote.user.login.toLowerCase() !== item.author.toLowerCase()) throw new Error('PR 作者已变化。')
       return remote.head.sha
     },

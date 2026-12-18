@@ -43,6 +43,7 @@ test('No findings is a completed review result, not approval, and another review
   assert.equal(noFindings({ ...item, myApproval: 'approved' }), true)
   assert.equal(needsApproval({ ...item, platform: 'local' }), false)
   assert.equal(needsApproval({ ...item, myApproval: 'unknown' }), false)
+  assert.equal(needsApproval({ ...item, myApproval: undefined }), false)
   for (const patch of [{ findings: undefined }, { state: 'running' }, { state: 'failed' }, { kind: 'mine' }, { closed: true }, { draft: true }, { head: '3'.repeat(40) }] as Partial<WorkItem>[]) {
     assert.equal(currentReview({ ...item, ...patch }), false)
     assert.equal(needsApproval({ ...item, ...patch }), false)

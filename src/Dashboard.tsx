@@ -6,12 +6,13 @@ import {
 } from 'lucide-react'
 import { useApp, type Scope } from './context'
 import { DemoRuleAction } from './DemoReviewRules'
+import { ApprovalBadge, ApprovalFilter } from './ApprovalBadge'
 import { ReviewSelection } from './ReviewRules'
 import { reviewBatchLimit } from '../shared/model'
 import { questions, type Question } from './assistant'
 import { treeFor, workItems } from './local'
 import {
-  activityFor, durationText, elapsed, identityFor, implementationStage, isTask, itemLabel, mine, needsAttention, needsVote, newReview, originOf, replacePr,
+  activityFor, demoReviewRule, durationText, elapsed, identityFor, implementationStage, isTask, itemLabel, mine, needsAttention, needsVote, newReview, originOf, replacePr,
   pending, people, progress, sourceOf, stage, statusOf, timeAgo,
   type PullRequest, type Task, type WorkItem,
 } from './domain'
@@ -160,8 +161,7 @@ function PrRow({ pr, selected, toggle }: { pr: PullRequest; selected: boolean; t
   const open = pending(pr).length
   return <tr onClick={() => openItem(pr)}>
     <td>{mine(pr) ? <ItemTitle item={pr} /> : <div className="review-title"><input type="checkbox" aria-label={`选择 PR #${pr.number} ${pr.title}`} checked={selected} disabled={!toggle} onClick={event => event.stopPropagation()} onChange={toggle} /><ItemTitle item={pr} /></div>}</td>
-    <td><div className="review-signals"><StatusPill pr={pr} />
-      {needsVote(pr) && <button className="approval-tag pending" onClick={event => { event.stopPropagation(); openItem(pr, 'approvals') }}>Need approval</button>}
+    <td><div className="review-signals">{needsVote(pr) ? <ApprovalBadge number={pr.number} conflict={pr.conflict} activate={() => openItem(pr, 'approvals')} /> : <StatusPill pr={pr} />}
       {!mine(pr) && pr.approved.includes('you') && <span className="approval-tag ok"><Check size={12} />Approved</span>}
     </div></td>
     <td><button className="cell-action" title={`查看 #${pr.number} 的构建与检查`} onClick={event => { event.stopPropagation(); openItem(pr, 'checks') }}>
@@ -200,7 +200,7 @@ function TaskRow({ task }: { task: Task }) {
   </tr>
 }
 
-const cleanFilter = { query: '', status: '', provider: '', origin: '', build: '', author: '', attention: false, asc: false }
+const cleanFilter = { query: '', status: '', provider: '', origin: '', build: '', author: '', attention: false, approvals: false, asc: false }
 type Filter = typeof cleanFilter
 
 function matches(item: WorkItem, filter: Filter) {
@@ -212,6 +212,7 @@ function matches(item: WorkItem, filter: Filter) {
     (!filter.status || filter.status === statusOf(item).label) &&
     (!filter.provider || (!!item.repo && filter.provider === item.provider)) &&
     (!filter.build || (!task && filter.build === item.build)) &&
+    (!filter.approvals || (!task && needsVote(item))) &&
     (!filter.attention || needsAttention(item))
 }
 
@@ -279,7 +280,7 @@ export function Dashboard() {
   const picked = eligible.filter(item => selection.includes(keyFor(item)))
   function review() {
     setState(previous => picked.reduce((next, pr) => {
-      const run = newReview('running', now, '手动评审当前版本')
+      const run = newReview('running', now, '手动评审当前版本', demoReviewRule(pr, previous.rules)?.passes)
       return replacePr(next, { ...pr, review: run }, activityFor(pr, run.reason, 'review', now))
     }, previous))
     choose([])
@@ -299,7 +300,8 @@ export function Dashboard() {
         </div>
         <ListTools key={scope} items={groups[scope]} filter={filter} update={update} />
       </div>
-      {scope === 'reviews' && <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(pr => pr.review?.phase === 'complete').length} choose={choose} review={review}>
+      {scope === 'reviews' && <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(pr => pr.review?.phase === 'complete').length} choose={choose} review={review}
+        quickFilter={<ApprovalFilter count={visible.filter(item => !isTask(item) && needsVote(item)).length} selected={filter.approvals} change={() => update({ approvals: !filter.approvals })} />}>
         <div className="author-summary"><button className="link" onClick={() => go('rules')}>管理自动评审规则</button></div>
       </ReviewSelection>}
       <table className={`work-table ${scope}`}>

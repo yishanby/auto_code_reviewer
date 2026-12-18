@@ -64,6 +64,7 @@ async function api(req: IncomingMessage, url: URL, service: Service) {
     if (path === '/api/sample') return service.sample()
     if (path === '/api/settings') service.settings(value)
     else if (path === '/api/review-rules') service.reviewRule(value)
+    else if (path === '/api/review-models/test') return service.testModels(value)
     else if (path === '/api/review-once') service.reviewOnce(value)
     else if (path === '/api/review-batch') return service.reviewBatch(value)
     else if (path === '/api/conversations/link') await service.conversations.bind(value)

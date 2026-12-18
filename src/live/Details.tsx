@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { buildStatus, canComment, canEdit, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
+import { activeReviewRule, buildStatus, canComment, canEdit, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
+import { reviewers, reviewerName, reviewFocus } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
-import { errorMessage, findProject, jobFor, linkedTree, request, sessionTarget, useLive, type Tab } from './client'
+import { errorMessage, findProject, jobFor, linkedTree, request, sessionTarget, useLive, type ApprovalPreview, type Tab } from './client'
 import { AccessNote, Choices, Initials, JobControls, OriginalLink, Pill, SourceIcon } from './Common'
 import { ManualVote } from './Approval'
 import { AuthorReview } from './ReviewAuthors'
@@ -90,6 +91,7 @@ function Chat({ item }: { item: WorkItem }) {
   const last = data.messages.at(-1)?.id
   const canSuggest = current.kind === 'review' || canEdit(project?.mode) && !current.fork
   const needsAnswer = !!current.question && !!current.project
+  const recipients = (needsAnswer || intent === 'suggest') && activeReviewRule(current, data.settings)?.passes
   useEffect(() => {
     let mounted = true
     request<Message[]>(`history?session=${encodeURIComponent(item.session)}`).then(entries => {
@@ -117,7 +119,7 @@ function Chat({ item }: { item: WorkItem }) {
       <button className="quiet" onClick={() => show({ kind: 'history' })}><History size={15} />会话历史</button>
     </div>
     <div className="drawer-body chat-body">
-      <div className="chat-hint"><LockKeyhole size={13} />对话只交给本地 Codex，不直接转发到 PR</div>
+      <div className="chat-hint"><LockKeyhole size={13} />{recipients ? `本次补充将交给 ${recipients.map(reviewerName).join('、')} 重新评审` : '对话只交给本地 Codex，不直接转发到 PR'}</div>
       {failure && <p className="error">{failure}</p>}
       {messages.map(message => message.role === 'event' ? <div className="chat-event" key={message.id}>{message.text}<MessageTime message={message} /></div>
         : <div className={`chat-message ${message.role === 'user' ? 'you' : 'codex'}`} key={message.id}>
@@ -181,6 +183,25 @@ function Changes({ item }: { item: WorkItem }) {
   </div>
 }
 
+function ReviewBreakdown({ item }: { item: WorkItem }) {
+  const reports = item.reviewReports
+  if (!reports?.length) return null
+  const completed = reports.filter(report => report.state === 'done').length
+  return <section className="review-breakdown" aria-label="模型评审结果">
+    <h3><Sparkles size={16} />分项评审 <span>{completed}/{reports.length} 完成</span></h3>
+    {reports.map(report => {
+      const state = report.state === 'running' && item.state !== 'running' ? 'stopped' : report.state
+      return <details key={report.reviewer} className={`model-result ${state}`} open={state === 'failed'}>
+        <summary><ChevronDown size={14} /><span title={`${reviewers[report.reviewer].engine} · ${report.model}`}>{reviewerName(report)}</span>
+          <span>{reviewFocus[report.focus]}</span><strong>{state === 'running' ? '评审中' : state === 'stopped' ? '已停止' : state === 'failed' ? '失败' : state === 'waiting' ? '待回答' : report.count ? `${report.count} 条建议` : '无发现'}</strong>
+        </summary>
+        <small>{reviewers[report.reviewer].engine} · {report.model}</small>
+        {report.summary && <p>{report.summary}</p>}
+      </details>
+    })}
+  </section>
+}
+
 function Summary({ item }: { item: WorkItem }) {
   const { data, open } = useLive()
   const tree = linkedTree(data, item)
@@ -198,10 +219,11 @@ function Summary({ item }: { item: WorkItem }) {
     {item.matchedBy && <div className="subtle">仓库来源：{item.matchedBy}</div>}
     {isWork(item) && item.description && <><h3>任务描述</h3><p>{item.description}</p></>}
     {!isWork(item) && item.description && <details className="fold"><summary><ChevronDown size={15} />PR 描述</summary><p>{item.description}</p></details>}
-    {item.summary && <><h3><Sparkles size={16} />Codex 结论</h3><p>{item.summary}</p></>}
+    {item.reviewReports ? <ReviewBreakdown item={item} /> : item.summary && <><h3><Sparkles size={16} />Codex 结论</h3><p>{item.summary}</p></>}
     {!!item.findings?.length && <h3>评审建议 · {item.findings.length}</h3>}
     {item.findings?.map((finding, index) => <article className="finding" key={index}>
       <div className="file-line"><span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span><FileCode2 size={14} />{finding.file}:{finding.line}</div>
+      {finding.reviewers && <small className="finding-models">{item.reviewReports?.filter(report => finding.reviewers?.includes(report.reviewer)).map(reviewerName).join(' · ')}</small>}
       <p>{finding.text}</p>
     </article>)}
     {item.checkResult && <div className="info-strip"><CheckCheck size={16} />{item.checkResult}</div>}
@@ -250,7 +272,7 @@ function Approvals({ item }: { item: WorkItem }) {
   </div>)}</>
 }
 
-export function Details({ item, tab }: { item: WorkItem; tab: Tab }) {
+export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; approval?: ApprovalPreview }) {
   const { data, show, open } = useLive()
   const project = findProject(data, item)
   const hasTree = !!linkedTree(data, item)
@@ -273,7 +295,11 @@ export function Details({ item, tab }: { item: WorkItem; tab: Tab }) {
       {tab === 'summary' && <Summary item={item} />}
       {tab === 'comments' && <Comments item={item} />}
       {tab === 'checks' && <Checks item={item} />}
-      {tab === 'approval' && <><ManualVote item={item} /><Approvals item={item} /></>}
+      {tab === 'approval' && <>
+        {approval === 'checking' ? <div className="info-strip" role="status"><LoaderCircle className="spin" size={16} />正在核对账号和最新提交，尚未批准…</div>
+          : <ManualVote item={item} approval={approval} />}
+        <ReviewBreakdown item={item} /><Approvals item={item} />
+      </>}
       {tab === 'changes' && <Changes item={item} />}
     </div>}
   </Dialog>

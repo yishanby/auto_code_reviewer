@@ -1,5 +1,6 @@
 import { CodeXml, Workflow } from 'lucide-react'
 import { autoReviews, canComment, currentReview, manualReviewReason, reviewAuthorKey, reviewRequest, type ReviewRuleAction, type WorkItem } from '../../shared/model'
+import type { ModelCheck, ReviewPass } from '../../shared/review'
 import { AddReviewRule, ReviewRules, type RuleSource } from '../ReviewRules'
 import { findProject, jobFor, useLive } from './client'
 import { Initials } from './Common'
@@ -21,27 +22,28 @@ export function authorLabel(item: WorkItem) {
   return account && account.toLowerCase() !== item.author.toLowerCase() ? `${item.author} (${account})` : item.author
 }
 
-function useChangeRule() {
+function useRuleActions() {
   const { post } = useLive()
-  return async (project: string, author: string, action: ReviewRuleAction) => !!await post('review-rules', { project, author, action },
-    action === 'enable' ? '已开启自动评审，正在同步该仓库的开放 PR' : action === 'disable' ? '已关闭这条自动评审规则' : '已删除规则，评审历史已保留')
+  const change = async (project: string, author: string, action: ReviewRuleAction, passes?: ReviewPass[]) => !!await post('review-rules', { project, author, action, passes },
+    action === 'configure' ? '已保存分工，下次评审生效' : action === 'enable' ? '已开启自动评审，正在同步该仓库的开放 PR' : action === 'disable' ? '已关闭这条自动评审规则' : '已删除规则，评审历史已保留')
+  return { change, testModels: (passes: ReviewPass[]) => post<ModelCheck[]>('review-models/test', passes) }
 }
 
 function useReviewRules() {
   const { data, busy, go } = useLive()
-  const change = useChangeRule()
+  const actions = useRuleActions()
   const authors = [...reviewAuthors(data.items, true).values()]
   const sources: RuleSource[] = data.projects.filter(repo => repo.platform !== 'local').map(repo => ({
     id: repo.id, name: repo.slug, provider: repo.platform === 'github' ? 'GitHub' : 'Azure DevOps', enabled: repo.enabled, canComment: canComment(repo.mode),
     authors: authors.filter(item => item.project === repo.id).map(item => ({ value: reviewAuthorKey(item), label: authorLabel(item) }))
       .sort((left, right) => left.label.localeCompare(right.label)),
   }))
-  return { sources, rules: data.settings.reviewRules, busy, change, connect: () => go('repos') }
+  return { sources, rules: data.settings.reviewRules, claude: data.diagnostics.claude, busy, ...actions, connect: () => go('repos') }
 }
 
 export function PrReviewRule({ item, compact }: { item: WorkItem; compact?: boolean }) {
   const { data, busy, go } = useLive()
-  const change = useChangeRule()
+  const actions = useRuleActions()
   const author = reviewAuthorKey(item)
   const repo = findProject(data, item)
   if (!author || !repo?.enabled || item.closed) return null
@@ -49,7 +51,7 @@ export function PrReviewRule({ item, compact }: { item: WorkItem; compact?: bool
     id: repo.id, name: repo.slug, provider: repo.platform === 'github' ? 'GitHub' : 'Azure DevOps', enabled: repo.enabled,
     canComment: canComment(repo.mode), authors: [{ value: author, label: authorLabel(item) }],
   }
-  return <AddReviewRule sources={[source]} rules={data.settings.reviewRules} busy={busy} change={change} connect={() => go('repos')}
+  return <AddReviewRule sources={[source]} rules={data.settings.reviewRules} claude={data.diagnostics.claude} busy={busy} {...actions} connect={() => go('repos')}
     compact={compact} target={{ project: repo.id, author, number: item.number }} />
 }
 

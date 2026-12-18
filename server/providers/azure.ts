@@ -167,6 +167,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       const detail = pull.parse(await request(path(item.number)))
       if (detail.status !== 'active' || detail.isDraft) throw new Error('PR 已关闭或转为草稿。')
       if (branch(detail.sourceRefName) !== item.source) throw new Error('PR 源分支已经变化。')
+      if (branch(detail.targetRefName) !== item.target) throw new Error('PR 目标分支已经变化。')
       return detail.lastMergeSourceCommit?.commitId ?? ''
     },
     async review(item, body) {

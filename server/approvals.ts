@@ -7,7 +7,7 @@ import { InputError, randomId } from './system'
 
 type ApprovalState = { actor: string; actorId: string; head: string; approved: boolean }
 type ApiFactory = (project: Project, settings: Settings) => Transport
-interface Ticket extends ApprovalPrompt { actorId: string; reference: string; job?: string; project: string }
+interface Ticket extends ApprovalPrompt { actorId: string; reference: string; project: string }
 const person = z.object({ id: z.string(), displayName: z.string().optional(), uniqueName: z.string().optional(), vote: z.number().optional() })
 const githubUser = z.object({ login: z.string(), type: z.string().optional() })
 
@@ -93,8 +93,8 @@ export class ManualApprovals {
     const { item: id, head } = z.object({ item: z.string(), head: z.string().regex(/^[a-f0-9]{40,64}$/i) }).strict().parse(value)
     const { item, project, reference, state } = await this.check(id, head)
     for (const [key, old] of this.tickets) if (old.expires < Date.now() || old.item === id) this.tickets.delete(key)
-    const prompt = { ticket: randomId(), item: id, head, actor: state.actor, expires: Date.now() + 60000 }
-    this.tickets.set(prompt.ticket, { ...prompt, actorId: state.actorId, project: project.id, reference, job: item.lastJob })
+    const prompt = { ticket: randomId(), item: id, head, job: item.lastJob, actor: state.actor, expires: Date.now() + 60000 }
+    this.tickets.set(prompt.ticket, { ...prompt, actorId: state.actorId, project: project.id, reference })
     return prompt
   }
 

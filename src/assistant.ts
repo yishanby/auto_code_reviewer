@@ -1,5 +1,5 @@
 import {
-  activityFor, beginTask, identityFor, isTask, mine, newReview, pending, replacePr, replaceTask,
+  activityFor, beginTask, demoReviewRule, identityFor, isTask, mine, newReview, pending, replacePr, replaceTask,
   resolveThread, withChat, type WorkItem, type Workspace,
 } from './domain'
 import { currentItem, threadKey, workItems } from './local'
@@ -68,7 +68,7 @@ export function sendToCodex(state: Workspace, context: WorkItem, input: string, 
     return respond('已记录这条说明，我会在本轮实现中一起考虑。')
   }
   if (!mine(item)) {
-    const review = item.review?.phase === 'running' ? item.review : newReview('running', now, '收到补充说明，正在复核')
+    const review = item.review?.phase === 'running' ? item.review : newReview('running', now, '收到补充说明，正在复核', demoReviewRule(item, state.rules)?.passes)
     next = replacePr(next, { ...item, review, updated: now }, activityFor(item, '已将补充说明加入评审', 'review', now))
     return respond('已纳入本轮评审。我会只读检查对应提交，不修改对方的分支。')
   }

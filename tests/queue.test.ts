@@ -112,6 +112,30 @@ test('PR eligibility, metadata updates, redelivery and supersession by a new SHA
   assert.equal(store.rows('run')[1].state, 'superseded')
 })
 
+test('retargeting and force-pushing back to an earlier SHA each enqueue exactly one new round', context => {
+  const store = testStore(context)
+  const repo = project({ platform: 'azure', slug: 'org/team/service' })
+  const pr = review(repo, { authorId: 'review-author', myApproval: 'pending' })
+  store.put('config', { ...store.settings, reviewRules: [ruleFor(pr)] })
+  for (const [index, version] of [pr, { ...pr, head: 'c'.repeat(40) }, pr, { ...pr, target: 'release' }].entries()) {
+    const sync = () => reconcile(store, [feed(repo, [version])])
+    sync(); sync()
+    const queued = store.queued()!
+    const current = store.get('item', pr.id)!
+    assert.equal(current.state, 'queued')
+    assert.equal(queued.head, version.head)
+    assert.equal(queued.automatic, true)
+    assert.equal(needsApproval(current), false)
+    assert.equal(current.reviewed, undefined)
+    assert.equal(current.findings, undefined)
+    store.put('run', { ...queued, state: 'done' })
+    store.put('item', { ...current, state: 'done', reviewed: reviewToken(version), findings: [] })
+    sync()
+    assert.ok(needsApproval(store.get('item', pr.id)!))
+    assert.equal(store.rows('run').length, index + 1)
+  }
+})
+
 test('own PR never self-reviews and validates only incoming active comments', context => {
   const store = testStore(context)
   const repo = project()

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { useApp } from './context'
 import { DemoRuleAction } from './DemoReviewRules'
+import { reviewFocus, reviewerName } from '../shared/review'
 import { questionFor } from './assistant'
 import { currentItem, threadKey, treeFor } from './local'
 import {
@@ -94,9 +95,9 @@ function Checks({ pr }: { pr: PullRequest }) {
   </div>
 }
 
-function DemoVote({ pr }: { pr: PullRequest }) {
+function DemoVote({ pr, preview = false }: { pr: PullRequest; preview?: boolean }) {
   const { setState } = useApp()
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirming] = useState(preview)
   if (pr.approved.includes('you')) return <div className="human-vote approved"><Check size={15} />Approved · 演示账号已批准</div>
   if (!needsVote(pr)) return null
   const vote = () => {
@@ -144,6 +145,7 @@ function RunSummary({ item }: { item: WorkItem }) {
     {(active || paused) && <><div className="progress-track"><span style={{ width: `${percent}%` }} /></div>
       <div className="run-data"><span>{task ? implementationStage(percent) : stage(percent)} · {percent}%</span><span>{durationText(elapsed(run, now))}</span></div></>}
     <p>{finished ? run.result ?? '代码改动和相关测试已完成。' : run.reason}</p>
+    {run.passes?.map(pass => <p key={pass.reviewer}>{reviewerName(pass)} · {reviewFocus[pass.focus]} · 仅演示</p>)}
   </div>
 }
 
@@ -263,7 +265,7 @@ export function Details({ item, tab }: { item: WorkItem; tab: DetailTab }) {
       {task && <TaskDetail task={item} />}
       {!task && tab === 'comments' && <Comments pr={item} />}
       {!task && tab === 'checks' && <Checks pr={item} />}
-      {!task && tab === 'approvals' && <><DemoVote pr={item} /><Approvals pr={item} /></>}
+      {!task && tab === 'approvals' && <><DemoVote key={item.revision} pr={item} preview /><Approvals pr={item} /></>}
     </div>}
   </Dialog>
 }

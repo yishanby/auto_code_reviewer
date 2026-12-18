@@ -42,6 +42,7 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
   const item: WorkItem = {
     ...remote, session: previous?.session ?? remote.session, linked: previous?.linked ?? remote.linked,
     state: previous?.state ?? 'idle', note: previous?.note ?? '', reviewed: previous?.reviewed, lastJob: previous?.lastJob,
+    reviewReports: previous?.reviewReports, reviewRound: previous?.reviewRound,
     question: previous?.question, choices: previous?.choices, summary: previous?.summary, findings: previous?.findings,
     checkResult: previous?.checkResult, comments: mergeComments(remote, previous), fixToken: previous?.fixToken,
     updated: remote.platform === 'local' && previous && !changed ? previous.updated : remote.updated,
@@ -50,11 +51,14 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
   }
   if (changed || previous?.closed || previous?.draft !== item.draft) {
     cancelPending(store, item.id, '代码版本已更新')
-    item.state = previous?.reviewed === reviewToken(remote) ? 'done' : 'idle'
+    item.state = !changed && previous.reviewed === reviewToken(remote) ? 'done' : 'idle'
     item.note = ''
     item.question = undefined
     item.choices = undefined
     if (changed) {
+      if (previous && item.kind === 'review') item.reviewRound = (previous.reviewRound ?? 0) + 1
+      item.reviewed = undefined; item.reviewReports = undefined
+      if (item.kind === 'review') item.lastJob = undefined
       item.findings = undefined; item.summary = undefined; item.checkResult = undefined
       item.comments = item.comments.map(comment => comment.deferred ? { ...comment, decision: undefined, deferred: false } : comment)
     }
@@ -83,7 +87,8 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
   if (!previous || changed || (!previous.draft && item.draft)) store.message(item.session, 'event', `${label(item)} · ${reason || (previous ? '更新代码' : '同步到工作台')}`, item.head)
   if (reason || item.state === 'waiting' || item.state === 'running') return
   if (item.kind === 'review') {
-    if (!reviewed && item.state !== 'queued') store.enqueue(item, 'review', reviewToken(item), '', !trial)
+    const key = item.reviewRound ? `${reviewToken(item)}:${item.reviewRound}` : reviewToken(item)
+    if (!reviewed && item.state !== 'queued') store.enqueue(item, 'review', key, '', !trial)
     return
   }
   const incoming = newComments(item)
