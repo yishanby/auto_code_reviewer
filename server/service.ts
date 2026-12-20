@@ -34,7 +34,8 @@ const reviewPasses = z.array(z.object({
 const reviewSchema = z.object({ item: short.min(1), token: z.string().min(1).max(600), previous: z.string().max(64).default('') }).strict()
 const settingsSchema = z.object({
   root: z.string().trim().min(1).max(900), interval: z.number().int().min(30).max(86400),
-  reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean(), passes: reviewPasses })).max(300), autoReviewLocal: z.boolean(),
+  reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean(), account: short.optional(), passes: reviewPasses })).max(300), autoReviewLocal: z.boolean(),
+  onlyAutoReviews: z.boolean().optional(),
   autoValidate: z.boolean(), autoFix: z.boolean(), autoReply: z.boolean(),
   pullTasks: z.boolean(), pullIssues: z.boolean(), autoImplement: z.boolean(),
   routes: z.record(z.string().min(1).max(400), z.string().max(100)), githubIdentity: ghRef, azureIdentity: adoRef,
@@ -150,7 +151,7 @@ export class Service {
     for (const project of Object.values(settings.routes)) if (project && !this.store.get('project', project)) throw new InputError('映射的仓库不存在。')
     const previous = this.store.settings
     this.store.transaction(() => {
-      this.store.put('config', { ...settings, reviewRules: previous.reviewRules })
+      this.store.put('config', { ...settings, onlyAutoReviews: settings.onlyAutoReviews ?? previous.onlyAutoReviews, reviewRules: previous.reviewRules })
       for (const item of this.store.rows('item')) {
         if (!item.project && item.area && !item.closed && previous.routes[item.area] !== settings.routes[item.area] && !item.linkedRepo && !item.choices?.length) {
           ingestTask(this.store, { ...item, question: undefined })
@@ -171,6 +172,37 @@ export class Service {
     try { return await result } finally { this.modelCheck = undefined }
   }
 
+  async addAzureReviewers(value: unknown) {
+    const input = z.strictObject({
+      project: short.min(1), repository: short.min(1), mode: z.enum(['review', 'comment', 'edit', 'publish']),
+      emails: z.array(z.string().trim().max(240).email().toLowerCase()).min(1).max(50),
+      passes: reviewPasses.unwrap(), confirm: z.literal(true),
+    }).parse(value)
+    const repo = this.store.get('project', input.project)
+    if (!repo?.enabled || repo.platform !== 'azure' || !repo.viewer || !repo.account || repo.slug !== input.repository || repo.mode !== input.mode) {
+      throw new InputError('请核对已同步的 Azure DevOps 仓库、身份及评论权限。', 409)
+    }
+    const settings = this.store.settings
+    const resolve = this.factory(repo, settings).resolveReviewAuthor
+    if (!resolve) throw new InputError('当前平台不支持查询评审账号。')
+    const reviewRules = [...settings.reviewRules]
+    if (reviewRules.length + input.emails.length > 300) throw new InputError('最多可添加 300 条自动评审规则。')
+    for (const account of input.emails) {
+      const author = await resolve(account)
+      if (reviewRules.some(rule => rule.project === repo.id && rule.author === author)) {
+        throw new InputError(`作者重复或已有规则：${account}。未保存任何新规则。`, 409)
+      }
+      reviewRules.push({ project: repo.id, author, account, enabled: true, passes: input.passes })
+    }
+    const latest = this.store.get('project', repo.id)
+    if (this.stopped || !latest?.enabled || latest.mode !== repo.mode || latest.slug !== repo.slug || latest.remoteId !== repo.remoteId ||
+      latest.identity !== repo.identity || latest.viewer !== repo.viewer || latest.account !== repo.account || latest.user !== repo.user ||
+      JSON.stringify(this.store.settings) !== JSON.stringify(settings)) throw new InputError('仓库或规则已变化，请重新核对。', 409)
+    this.store.put('config', { ...settings, reviewRules })
+    this.sync()
+    return { project: repo.id, added: input.emails.length }
+  }
+
   reviewRule(value: unknown) {
     const { project, author, action, passes } = ruleTarget.extend({ action: z.enum(['enable', 'disable', 'delete', 'configure']), passes: reviewPasses }).parse(value)
     const settings = this.store.settings
@@ -180,7 +212,8 @@ export class Service {
     if (action === 'enable') {
       const repo = this.store.get('project', project)
       if (!repo?.enabled || repo.platform === 'local') throw new InputError('请选择已启用的远端仓库。')
-      if (!this.store.rows('item').some(item => item.project === project && item.platform === repo.platform && reviewAuthorKey(item) === author)) {
+      const verified = repo.platform === 'azure' && settings.reviewRules.some(rule => rule.project === project && rule.author === author && rule.account)
+      if (!verified && !this.store.rows('item').some(item => item.project === project && item.platform === repo.platform && reviewAuthorKey(item) === author)) {
         throw new InputError('请从该仓库已同步的他人 PR 中选择作者。')
       }
       if (reviewRules.length > 300) throw new InputError('最多可添加 300 条自动评审规则。')

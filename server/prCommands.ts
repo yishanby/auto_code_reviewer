@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { canComment, currentReview, reviewAuthorKey, reviewAuthors, reviewRequest, type Project, type Settings, type WorkItem } from '../shared/model'
+import { canComment, currentReview, needsApproval, reviewAuthorKey, reviewAuthors, reviewRequest, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
 import type { Service } from './service'
 import { hash, InputError, randomId } from './system'
@@ -17,6 +17,8 @@ const ruleCommand = z.discriminatedUnion('action', [
     project: id, author: id, plan: z.string().min(1).max(4096).optional(), ...confirmation }),
 ])
 const command = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('azure-add'), project: id, repository: id, mode: id, emails: z.array(id).min(1).max(50),
+    plan: z.string().min(1).max(4096), confirm: z.literal(true) }),
   z.strictObject({ action: z.literal('list'), kind: z.enum(['review', 'mine']), offset }),
   z.strictObject({ action: z.literal('show'), item: id }),
   z.strictObject({ action: z.literal('review'), ...target }),
@@ -28,7 +30,7 @@ export type PrCommand = z.input<typeof command>
 
 function overview(item: WorkItem, repository: string) {
   const { id, kind, platform, project, number, title, author, url, head, target, draft, state, lastJob } = item
-  return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob }
+  return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, readyToSignOff: needsApproval(item) }
 }
 
 function versionOf(item: WorkItem) {
@@ -40,7 +42,7 @@ function remoteRule(settings: Settings, repo: Project | undefined, project: stri
   const saved = settings.reviewRules.find(rule => rule.project === project && rule.author === author)
   const scope = {
     project, repository: repo?.slug, platform: repo?.platform, projectEnabled: !!repo?.enabled, author,
-    canComment: canComment(repo?.mode), exists: !!saved, enabled: !!saved?.enabled, passes: saved?.passes,
+    account: saved?.account, canComment: canComment(repo?.mode), exists: !!saved, enabled: !!saved?.enabled, passes: saved?.passes,
   }
   const version = hash(JSON.stringify([scope, repo?.mode, repo?.viewer, repo?.user, repo && identity(repo, settings)]))
   return { ...scope, version }
@@ -59,7 +61,7 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
   const repos = new Map(projects.map(repo => [repo.id, repo]))
   if (input.action === 'rules') {
     const rules = settings.reviewRules.map(({ project, author }) => remoteRule(settings, repos.get(project), project, author))
-    return { rules, local: localRule(settings, projects) }
+    return { rules, local: localRule(settings, projects), onlyAutoReviews: !!settings.onlyAutoReviews }
   }
   if (input.action === 'targets') {
     const authors = [...reviewAuthors(store.rows('item'), true).values()].filter(item => repos.get(item.project)?.enabled)
@@ -91,12 +93,17 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
 export function prCommand(service: Service, value: unknown) {
   const input = command.parse(value)
   const { store } = service
+  if (input.action === 'azure-add') {
+    const { project, repository, mode, emails, plan, confirm } = input
+    return service.addAzureReviewers({ project, repository, mode, emails, passes: JSON.parse(plan), confirm })
+  }
   if (input.action === 'rules' || input.action === 'targets' || input.action === 'rule' || input.action === 'local-rule') {
     return manageRules(service, input)
   }
   if (input.action === 'list') {
     const enabled = new Map(store.rows('project').filter(repo => repo.enabled).map(repo => [repo.id, repo.slug]))
-    const items = store.rows('item').filter(item => item.kind === input.kind && !item.closed && enabled.has(item.project))
+    const settings = store.settings
+    const items = store.rows('item').filter(item => item.kind === input.kind && !item.closed && enabled.has(item.project) && visibleInReviewList(item, settings))
     const end = input.offset + 50
     return { items: items.slice(input.offset, end).map(item => overview(item, enabled.get(item.project)!)), nextOffset: end < items.length ? end : null }
   }

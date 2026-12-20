@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import { github } from '../server/providers/github'
 import { azure } from '../server/providers/azure'
 import { defaults } from '../server/store'
-import { buildStatus } from '../shared/model'
+import { buildStatus, visibleInReviewList } from '../shared/model'
 import { repositorySlug } from '../shared/repository'
 import { project } from './support'
 import { identity, validIdentity } from '../server/auth'
-import { type Transport } from '../server/providers/api'
+import { transport, type Transport } from '../server/providers/api'
 
 const settings = defaults()
 const githubRepo = project()
@@ -112,6 +112,71 @@ test('GitHub: issue permission failure does not erase issues or prevent reading 
 })
 
 const azureRepo = project({ platform: 'azure', slug: 'org/Dev Team/console', id: 'azure' })
+test('Azure directory lookups do not change the origin of repository requests', async context => {
+  const repo = { ...azureRepo, identity: 'REVIEWFLOW_FIXTURE_PAT' }
+  const previous = process.env.REVIEWFLOW_FIXTURE_PAT
+  process.env.REVIEWFLOW_FIXTURE_PAT = 'fixture'
+  context.after(() => {
+    if (previous === undefined) delete process.env.REVIEWFLOW_FIXTURE_PAT
+    else process.env.REVIEWFLOW_FIXTURE_PAT = previous
+  })
+  const urls: string[] = []
+  context.mock.method(globalThis, 'fetch', async (url: string) => {
+    urls.push(url)
+    return Response.json({})
+  })
+  await transport(repo, settings, 'vssps')('/org/_apis/identities')
+  await transport(repo, settings)('/org/_apis/git')
+  assert.deepEqual(urls, ['https://vssps.dev.azure.com/org/_apis/identities', 'https://dev.azure.com/org/_apis/git'])
+})
+
+test('ADO respects successful Retry-After and 429 across clients without replaying writes', async context => {
+  const repo = { ...azureRepo, slug: 'limit/team/repo', identity: 'REVIEWFLOW_LIMIT_PAT' }
+  const previous = process.env.REVIEWFLOW_LIMIT_PAT
+  process.env.REVIEWFLOW_LIMIT_PAT = 'fixture'
+  context.after(() => {
+    if (previous === undefined) delete process.env.REVIEWFLOW_LIMIT_PAT
+    else process.env.REVIEWFLOW_LIMIT_PAT = previous
+  })
+  let now = Date.now()
+  context.mock.method(Date, 'now', () => now)
+  let calls = 0
+  context.mock.method(globalThis, 'fetch', async () => {
+    calls++
+    if (calls === 1) return Response.json({}, { headers: { 'Retry-After': '5' } })
+    if (calls === 2) return Response.json({}, { status: 429 })
+    return Response.json({})
+  })
+  const first = transport(repo, settings)
+  const second = transport({ ...repo, slug: 'LIMIT/team/other' }, settings)
+  await first('/limit/read')
+  await assert.rejects(second('/limit/comment', {}), /限流/)
+  assert.equal(calls, 1)
+  now += 5000
+  await assert.rejects(second('/limit/read'), /429/)
+  await assert.rejects(first('/limit/read'), /限流/)
+  assert.equal(calls, 2)
+  now += 60000
+  await first('/limit/read')
+  assert.equal(calls, 3)
+})
+
+test('Azure review roster accepts only exact active identities, never the viewer, a group or an ambiguous match', async () => {
+  const id = '12345678-1234-4123-8123-123456789abc'
+  const person = { id, isActive: true, properties: { Account: { $value: 'author@example.org' } } }
+  let value: unknown[] = [person]
+  const directory: Transport = async path => {
+    assert.ok(path.startsWith('/org/_apis/identities?'))
+    return { value }
+  }
+  const lookup = (viewer: string) => azure({ ...azureRepo, viewer }, settings, undefined, directory).resolveReviewAuthor!('Author@example.org')
+  assert.equal(await lookup('me'), `azure:${id}`)
+  await assert.rejects(lookup(id), /自己的 PR/)
+  for (value of [[person, person], [{ ...person, isContainer: true }], [{ ...person, isActive: false }], [{ ...person, properties: { Mail: { $value: 'another@example.org' } } }]]) {
+    await assert.rejects(lookup('me'), /无法唯一匹配/)
+  }
+})
+
 const person = { id: 'me', displayName: 'Me', uniqueName: 'owner@example.invalid' }
 const reviewer = { id: 'reviewer', displayName: 'Taylor', vote: 10 }
 const adoPull = {
@@ -180,6 +245,38 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   assert.match(writes[0].path, /threads\/6\/comments/)
   assert.match(writes[1].path, /threads\?/)
   assert.deepEqual((writes[2].body as { workItemRefs: unknown }).workItemRefs, [{ id: '1234' }])
+})
+
+test('scoped Azure sync avoids per-PR fan-out and requires active published PRs even for tracked authors', async () => {
+  const config = { ...settings, onlyAutoReviews: true, pullTasks: false, reviewRules: [{ project: azureRepo.id, author: 'azure:reviewer', enabled: true }] }
+  const published = { ...adoPull, createdBy: reviewer, isDraft: false }
+  const entries = [published, { ...published, pullRequestId: 13, isDraft: true },
+    { ...published, pullRequestId: 14, status: 'completed' }, { ...published, pullRequestId: 15, status: 'abandoned' },
+    { ...published, pullRequestId: 16, isDraft: undefined }, { ...published, pullRequestId: 17, createdBy: { id: 'other' } }]
+  const calls: string[] = []
+  let fresh = published
+  const mock: Transport = async path => {
+    calls.push(path)
+    if (path.includes('/connectionData?')) return { authenticatedUser: person }
+    if (path.includes('repositories/console?')) return { id: 'repo-guid', project: { id: 'project-guid' } }
+    if (path.includes('searchCriteria.status=active')) return { value: entries }
+    if (path.includes('/pullrequests/12?')) return fresh
+    return { value: [] }
+  }
+  const client = azure(azureRepo, config, mock)
+  const feed = await client.sync(azureRepo, config, new Set(['azure:pr:12']))
+  assert.equal(calls.length, 3)
+  assert.deepEqual(feed.prs.filter(pr => visibleInReviewList(pr, config)).map(pr => pr.number), [12])
+  const pr = feed.prs[0]
+  assert.equal(pr.detailsDeferred, true)
+  assert.equal(visibleInReviewList({ ...pr, closed: true }, config), false)
+  const synced = azure(feed.project, config, mock)
+  fresh = { ...published, isDraft: true }
+  await assert.rejects(synced.reviewDetails!(pr), /已变化/)
+  assert.equal(calls.length, 4)
+  fresh = { ...published, status: 'completed' }
+  await assert.rejects(synced.checkHead(pr), /已关闭/)
+  assert.equal(calls.length, 5)
 })
 
 test('Azure: sync reads beyond 600 active PRs and fetches overlapping page entries only once', async () => {

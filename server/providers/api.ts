@@ -11,6 +11,7 @@ export interface Feed {
 }
 
 export interface PlatformClient {
+  resolveReviewAuthor?: (email: string) => Promise<string>
   sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>) => Promise<Feed>
   reviewDetails?: (item: WorkItem) => Promise<Pick<WorkItem, 'description' | 'comments' | 'checks' | 'updated'>>
   checkHead: (item: WorkItem) => Promise<string>
@@ -21,9 +22,31 @@ export interface PlatformClient {
 
 export type Transport = (path: string, body?: unknown, verb?: 'PUT') => Promise<unknown>
 
-export function transport(project: Project, settings: Settings): Transport {
+// A sync, the worker and the UI use different clients but share the same ADO quota.
+const azureCooldowns = new Map<string, number>()
+
+export function azureCooldown(project: Project) {
+  if (project.platform !== 'azure') return 0
+  const org = project.slug.split('/')[0].toLowerCase()
+  return Math.max(0, (azureCooldowns.get(org) ?? 0) - Date.now())
+}
+
+function observeRetryAfter(project: Project, response: Response) {
+  const raw = response.headers.get('retry-after')?.trim()
+  const now = Date.now()
+  const delay = raw && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) * 1000 : raw ? Date.parse(raw) - now : 0
+  const wait = Number.isFinite(delay) && delay > 0 ? delay : response.status === 429 ? 60000 : 0
+  if (!wait) return
+  const org = project.slug.split('/')[0].toLowerCase()
+  azureCooldowns.set(org, Math.max(azureCooldowns.get(org) ?? 0, now + wait))
+}
+
+export function transport(project: Project, settings: Settings, azureHost: 'dev' | 'vssps' = 'dev'): Transport {
   const github = project.platform === 'github'
+  const origin = github ? 'https://api.github.com' : azureHost === 'vssps' ? 'https://vssps.dev.azure.com' : 'https://dev.azure.com'
   return async (path, body, verb) => {
+    const remaining = azureCooldown(project)
+    if (remaining) throw new InputError(`ADO 限流暂停中，${Math.ceil(remaining / 1000)} 秒后再试。`, 429)
     const auth = await authorization(project, settings)
     if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) throw new InputError('无效的平台请求地址。')
     const method = verb || (body === undefined ? 'GET' : 'POST')
@@ -34,12 +57,14 @@ export function transport(project: Project, settings: Settings): Transport {
       const output = await run('gh', args, { input, env: { GH_PROMPT_DISABLED: '1' }, timeout: 35000, limit: 20_000_000 })
       return output.trim() ? JSON.parse(output) : {}
     }
-    const url = (github ? 'https://api.github.com' : 'https://dev.azure.com') + path
+    const url = origin + path
     const response = await fetch(url, {
       method, body: input, redirect: 'error', signal: AbortSignal.timeout(35000),
       headers: { Authorization: auth, 'User-Agent': 'ReviewFlow-local', Accept: 'application/json', 'Content-Type': 'application/json' },
     })
+    if (!github) observeRetryAfter(project, response)
     if (!response.ok) {
+      if (!github && response.status === 429) throw new InputError(`ADO HTTP 429：暂停请求 ${Math.ceil(azureCooldown(project) / 1000)} 秒。`, 429)
       const hint = response.status === 401 ? '身份未授权，请检查配置的环境变量' : response.status === 403 ? '权限不足或达到平台限制' : response.status === 404 ? '仓库或记录不存在，或无访问权限' : response.status === 429 ? '请求过于频繁，请调大同步间隔' : '请检查平台状态与权限'
       throw new Error(`${project.platform} HTTP ${response.status}：${hint}`)
     }

@@ -1,12 +1,17 @@
 import { z } from 'zod'
 import { autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
-import { hash, messageOf } from '../system'
+import { hash, InputError, messageOf } from '../system'
 
 const user = z.object({ id: z.string(), displayName: z.string().optional(), uniqueName: z.string().optional(), vote: z.number().optional() })
+const field = z.object({ $value: z.string() }).nullish()
+const directoryUser = z.object({
+  id: z.guid(), isActive: z.boolean(), isContainer: z.boolean().optional(),
+  properties: z.object({ Account: field, Mail: field }),
+})
 const commit = z.object({ commitId: z.string() })
 const pull = z.object({
-  pullRequestId: z.number().int().positive(), status: z.string().optional(), title: z.string(), description: z.string().nullish(),
+  pullRequestId: z.number().int().positive(), status: z.string(), title: z.string(), description: z.string().nullish(),
   createdBy: user, reviewers: z.array(user).default([]), creationDate: z.string(), isDraft: z.boolean().optional(),
   sourceRefName: z.string(), targetRefName: z.string(), lastMergeSourceCommit: commit.nullish(), lastMergeTargetCommit: commit.nullish(),
   mergeStatus: z.string().optional(), forkSource: z.unknown().optional(),
@@ -71,7 +76,8 @@ function adaptTask(project: Project, raw: z.infer<typeof ticketSchema>, projectP
   }
 }
 
-export function azure(project: Project, settings: Settings, api: Transport = transport(project, settings)): PlatformClient {
+export function azure(project: Project, settings: Settings, api: Transport = transport(project, settings),
+  directory: Transport = transport(project, settings, 'vssps')): PlatformClient {
   const [organization, team, repo] = project.slug.split('/').map(encodeURIComponent)
   const projectPath = `/${organization}/${team}`
   const root = `${projectPath}/_apis/git/repositories/${repo}`
@@ -105,7 +111,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       title: detail.title, description: description(detail.description), updated: date(detail.creationDate), url: prLink(number), author: display(detail.createdBy),
       authorId: detail.createdBy.id, authorAccount: detail.createdBy.uniqueName, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
       head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
-      draft: detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
+      draft: !mine && settings.onlyAutoReviews ? detail.isDraft !== false : detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
       approvals: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) >= 5).map(display),
       requested: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) < 5).map(display),
     }
@@ -115,20 +121,21 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     if (!repo.remoteId || !repo.viewer || !repo.account) throw new Error('请先同步仓库身份。')
     const optional = async (endpoint: string, message: string) => {
       try { return await request(endpoint) } catch (error) {
-        if (!warn) throw error
+        if (!warn || error instanceof InputError && error.status === 429) throw error
         warn(message)
         return { value: [] }
       }
     }
-    const [detailRaw, notes, statuses, builds] = await Promise.all([
-      request(path(number)), request(`${path(number)}/threads`),
+    const detail = pull.parse(await request(path(number)))
+    if (detail.pullRequestId !== number) throw new Error('Azure DevOps 返回的 PR 编号不匹配。')
+    if (detail.status !== 'active') return
+    const item = summary(detail, repo)
+    if (settings.onlyAutoReviews && item.kind === 'review' && item.draft) return item
+    const [notes, statuses, builds] = await Promise.all([
+      request(`${path(number)}/threads`),
       optional(`${path(number)}/statuses?latestOnly=true`, '缺少 PR 状态读取权限或状态服务暂不可用。'),
       optional(`${projectPath}/_apis/build/builds?branchName=${encodeURIComponent(`refs/pull/${number}/merge`)}&repositoryId=${encodeURIComponent(repo.remoteId)}&repositoryType=TfsGit&$top=20`, '无法读取流水线，请检查 Build 读取权限。'),
     ])
-    const detail = pull.parse(detailRaw)
-    if (detail.pullRequestId !== number) throw new Error('Azure DevOps 返回的 PR 编号不匹配。')
-    if (detail.status && detail.status !== 'active') return
-    const item = summary(detail, repo)
     for (const group of unwrap(thread, notes)) {
       if (group.isDeleted) continue
       const resolved = !!group.status && !['active', 'pending', 'unknown', 1, 6].includes(group.status)
@@ -156,6 +163,19 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
   }
 
   return {
+    async resolveReviewAuthor(email) {
+      const path = `/${organization}/_apis/identities?searchFilter=MailAddress&filterValue=${encodeURIComponent(email)}&queryMembership=None&api-version=7.1`
+      const matches = unwrap(directoryUser, await directory(path)).filter(person =>
+        person.isActive && !person.isContainer && [person.properties.Account, person.properties.Mail]
+          .some(entry => entry?.$value.toLowerCase() === email.toLowerCase()))
+      if (matches.length !== 1) throw new InputError(`无法唯一匹配有效的 Azure DevOps 账号：${email}`)
+      const person = matches[0]
+      if ([person.id, person.properties.Account?.$value, person.properties.Mail?.$value].some(value =>
+        value && [project.viewer, project.account, project.user].some(me => me && me.toLowerCase() === value.toLowerCase()))) {
+        throw new InputError('不能为自己的 PR 创建自动评审规则。')
+      }
+      return `azure:${person.id.toLowerCase()}`
+    },
     async reviewDetails(item) {
       const fresh = await readPull(item.number, project)
       if (!fresh || fresh.kind !== 'review' || fresh.head !== item.head || fresh.base !== item.base ||
@@ -180,13 +200,15 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       for (let offset = 0; ; offset += pageSize) {
         const page = unwrap(pull, await request(`${prRoot}?searchCriteria.status=active&$top=${pageSize}&$skip=${offset}`))
         const previous = active.size
-        for (const entry of page) active.set(entry.pullRequestId, summary(entry, result))
+        for (const entry of page) {
+          if (entry.status === 'active') active.set(entry.pullRequestId, summary(entry, result))
+        }
         if (page.length < pageSize) break
         if (active.size === previous) throw new Error('Azure DevOps 重复返回同一页 PR，未替换原有数据。')
       }
 
       for (const item of active.values()) {
-        if (active.size > 600 && item.kind === 'review' && !autoReviews(item, settings) && !tracked?.has(item.id)) {
+        if (item.kind === 'review' && (settings.onlyAutoReviews || active.size > 600 && !autoReviews(item, settings) && !tracked?.has(item.id))) {
           prs.push({ ...item, detailsDeferred: true })
           continue
         }
@@ -196,13 +218,16 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       let tasks: WorkItem[] = []
       let tasksRead = false
       if (settings.pullTasks) {
-        try { tasks = await getTasks(result); tasksRead = true } catch (error) { warning = `工作项同步失败：${messageOf(error)}` }
+        try { tasks = await getTasks(result); tasksRead = true } catch (error) {
+          if (error instanceof InputError && error.status === 429) throw error
+          warning = `工作项同步失败：${messageOf(error)}`
+        }
       }
       return { project: result, prs, tasks, warning, tasksRead }
     },
     async checkHead(item) {
       const detail = pull.parse(await request(path(item.number)))
-      if (detail.status !== 'active' || detail.isDraft) throw new Error('PR 已关闭或转为草稿。')
+      if (detail.status !== 'active' || detail.isDraft || settings.onlyAutoReviews && item.kind === 'review' && detail.isDraft !== false) throw new Error('PR 已关闭或未发布。')
       if (branch(detail.sourceRefName) !== item.source) throw new Error('PR 源分支已经变化。')
       if (branch(detail.targetRefName) !== item.target) throw new Error('PR 目标分支已经变化。')
       return detail.lastMergeSourceCommit?.commitId ?? ''

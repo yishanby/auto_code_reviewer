@@ -67,6 +67,12 @@ $rule
 
 **与单次 `review` 不同，启用规则可能立即触发评审，并在 `canComment: true` 时向平台发评论。** 范围是指定作者在该仓库的当前及后续符合条件的 PR。规则变更会触发服务同步，其他已授权自动化仍会运行。确认范围后可执行 `node --import tsx server/cli.ts rules enable $rule.project $rule.author $rule.version --confirm`，随后用 `rules list` 核对。规则保存成功不代表评审已经完成。
 
+Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <passes-json> --confirm` 添加尚未创建 PR 的作者。传入已同步的项目 ID、完整仓库标识、当前权限模式、逗号分隔的邮箱（最多 50 个）和模型分工。只接受组织目录中唯一匹配的有效个人账号，按稳定 ID 保存。遇到自己、重复作者、已有规则或身份不明确时整批不保存。该命令仅新增，不会覆盖已有规则。
+
+在「自动化规则」勾选「仅显示自动评审范围」并保存，默认打开「我的评审」，列表、计数及 `list review` 仅显示已开启规则下的开放、已发布 PR。Azure DevOps 要求 `status=active` 且 `isDraft=false`，归档筛选不能重新显示已关闭项。其他作者仍会同步，不影响「我的 PR」或「我的任务」。`readyToSignOff` 表示当前版本评审完成、无发现且待人工批准，并非 ADO 投票或构建通过。
+
+该模式下，Azure DevOps 对他人的 PR 只定期读取分页摘要；打开详情或作业执行时才加载评论和检查，同一 PR 同时加载时共享请求。模型开始评审前和发布前会核对最新提交和发布状态。收到 `Retry-After` 后，同一组织的 REST 请求在指定时间内暂停；HTTP 429 未指定有效等待时间时暂停 60 秒。不会自动重发评论或投票。
+
 ## 第一次试用
 
 1. 空工作台可点击「用样例运行一次真实评审」，在数据目录中创建一个小型 Git 样例，调用实际的 Codex CLI。会使用所选模型的额度。这个样例不访问外部代码平台。

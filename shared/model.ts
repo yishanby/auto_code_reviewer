@@ -12,6 +12,7 @@ export type Build = 'passed' | 'failed' | 'running' | 'none'
 export interface ReviewRule {
   project: string
   author: string
+  account?: string
   enabled: boolean
   passes?: ReviewPass[]
 }
@@ -33,6 +34,7 @@ export interface Settings {
   root: string
   interval: number
   reviewRules: ReviewRule[]
+  onlyAutoReviews?: boolean
   autoReviewLocal: boolean
   autoValidate: boolean
   autoFix: boolean
@@ -289,6 +291,10 @@ export function activeReviewRule(item: WorkItem, settings: Settings) {
 export function autoReviews(item: WorkItem, settings: Settings) {
   if (item.kind !== 'review') return false
   return item.platform === 'local' ? settings.autoReviewLocal : !!activeReviewRule(item, settings)
+}
+
+export function visibleInReviewList(item: WorkItem, settings: Settings) {
+  return item.kind !== 'review' || !settings.onlyAutoReviews || (!item.closed && !item.draft && autoReviews(item, settings))
 }
 
 export function reviewBlocker(item: WorkItem) {

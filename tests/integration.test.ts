@@ -528,6 +528,40 @@ test('CLI rules require a confirmed repository and author, reuse review scheduli
   assert.equal(store.get('item', pr.id)?.state, 'done')
 })
 
+test('verified Azure rules apply atomically to future authors and filter only the review list', async context => {
+  const repo = project({ platform: 'azure', slug: 'org/team/repo', viewer: 'me', account: 'me', mode: 'comment' })
+  const prs: WorkItem[] = []
+  const { service, store } = setup(context, async () => answer(), {
+    ...mockProvider, async sync() { return feed(repo, prs) },
+    async resolveReviewAuthor(email) {
+      if (email === 'unknown@example.org') throw new Error('Unknown account')
+      return `azure:${email.split('@')[0]}`
+    },
+  })
+  store.put('project', repo)
+  const { cli } = await startCli(context, service)
+  const passes = defaultPasses.slice(0, 2)
+  const add = (emails: string) => cli('rules', 'azure-add', repo.id, repo.slug, repo.mode, emails, JSON.stringify(passes), '--confirm')
+  await assert.rejects(add('alice@example.org,unknown@example.org'), /Unknown account/)
+  assert.equal(store.settings.reviewRules.length, 0)
+  assert.equal((await add('alice@example.org,bob@example.org')).added, 2)
+  await service.sync()
+  assert.deepEqual(store.settings.reviewRules[0].passes, passes)
+  assert.equal(store.rows('run').length, 0)
+  const pr = review(repo, { authorId: 'alice', myApproval: 'pending' })
+  prs.push(pr, { ...pr, id: 'draft', draft: true }, { ...pr, id: 'different', authorId: 'other' }, { ...pr, id: 'own', kind: 'mine' })
+  reconcile(store, [feed(repo, prs)])
+  assert.deepEqual(store.rows('run').map(job => job.item), [pr.id])
+  assert.equal((await cli('list', 'review')).items.length, 3)
+  store.put('config', { ...store.settings, onlyAutoReviews: true })
+  assert.deepEqual((await cli('list', 'review')).items.map((row: WorkItem) => row.id), [pr.id])
+  assert.equal((await cli('list', 'mine')).items[0].id, 'own')
+  store.put('item', { ...pr, state: 'done', reviewed: reviewToken(pr), findings: [] })
+  assert.equal((await cli('show', pr.id)).readyToSignOff, true)
+  store.put('item', { ...pr, state: 'done', reviewed: 'stale', findings: [] })
+  assert.equal((await cli('show', pr.id)).readyToSignOff, false)
+})
+
 test('CLI local review is a separate, versioned switch and never rewrites PR maintenance settings', async context => {
   const { service, store } = setup(context, async () => answer())
   const { cli } = await startCli(context, service)

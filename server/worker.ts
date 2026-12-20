@@ -4,8 +4,8 @@ import type { Assistant, AssistantOutput } from './codex'
 import { Conversations, verifyLinkedTree } from './conversations'
 import { changedFiles, changesDigest, compare, fetchCommit, inspectTree, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
 import type { ClientFactory } from './providers'
-import { initialize, prId } from './providers/api'
-import { publishTree } from './publish'
+import { azureCooldown, initialize, prId } from './providers/api'
+import { assertHead, publishTree } from './publish'
 import { applyDecisions, discussionToken, mergeDecisions, planResponse, queueValidation, validationBatch } from './ownPr'
 import { completeReview, reviewSkipReason } from './reviewer'
 import { reviewPanel } from './review'
@@ -31,6 +31,7 @@ function matchesWorkflow(job: TaskRun, item: WorkItem) {
 
 export class Worker {
   private active?: { job: string; controller: AbortController }
+  private readonly loadingDetails = new Map<string, Promise<void>>()
   private draining?: Promise<void>
   private stopping = false
   constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations: Conversations, private readonly refresh: () => void) {}
@@ -44,9 +45,18 @@ export class Worker {
   async idle() { await this.draining }
 
   async loadReviewDetails(id: string) {
+    const pending = this.loadingDetails.get(id)
+    if (pending) return pending
+    const request = this.fetchReviewDetails(id)
+    this.loadingDetails.set(id, request)
+    try { await request } finally { this.loadingDetails.delete(id) }
+  }
+
+  private async fetchReviewDetails(id: string) {
     const item = this.store.get('item', id)
     const project = item && this.store.get('project', item.project)
-    if (!item || !project?.enabled || item.closed || item.platform !== 'azure' || project.platform !== 'azure' || item.kind !== 'review') {
+    if (!item || !project?.enabled || item.closed || item.platform !== 'azure' || project.platform !== 'azure' || item.kind !== 'review' ||
+      this.store.settings.onlyAutoReviews && item.draft) {
       throw new InputError('请选择已启用仓库中的开放 Azure DevOps PR。', 409)
     }
     if (!item.detailsDeferred) return
@@ -67,6 +77,9 @@ export class Worker {
     while (!this.stopping) {
       const next = this.store.queued()
       if (!next) return
+      const item = this.store.get('item', next.item)
+      const project = item && this.store.get('project', item.project)
+      if (project && azureCooldown(project)) return
       const controller = new AbortController()
       this.active = { job: next.id, controller }
       try { await this.execute(next, controller.signal) } finally { this.active = undefined }
@@ -279,6 +292,11 @@ export class Worker {
         this.finish(job, 'done', '等待你回答', { ...stats, ...extra, state: 'waiting', question, choices: result.choices, summary: result.summary })
       }
       if (reviewing) {
+        if (project.platform === 'azure' && settings.onlyAutoReviews) {
+          stage('核对 PR 发布状态')
+          await assertHead(this.clientFor(project, settings), item)
+          assertCurrent()
+        }
         const result = await ask('review', false, job.input)
         assertCurrent()
         const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined

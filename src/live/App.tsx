@@ -161,7 +161,7 @@ export default function LiveApp() {
     {offline ? <><p>无法连接本地服务。请在项目目录运行 <code>npm run dev</code>。</p><button className="btn" onClick={refresh}><RefreshCw size={15} />重连</button><a className="link" href="?demo=1">查看独立演示版</a></> : <p>正在连接本地服务…</p>}
   </div>
   const visible = data.items.filter(entry => activeItem(data, entry))
-  const scope = choice ?? (visible.some(entry => entry.kind === 'mine') ? 'mine' : visible.some(entry => entry.kind === 'review') ? 'review' : visible.length ? 'tasks' : 'mine')
+  const scope = choice ?? (data.settings.onlyAutoReviews ? 'review' : visible.some(entry => entry.kind === 'mine') ? 'mine' : visible.some(entry => entry.kind === 'review') ? 'review' : visible.length ? 'tasks' : 'mine')
   const open = (target: WorkItem, tab = initialTab(target)) => show({ kind: 'details', id: target.id, tab })
   async function previewApproval(target: WorkItem) {
     if (!needsApproval(target) || pending.current) return

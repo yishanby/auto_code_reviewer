@@ -8,6 +8,7 @@ const usage = [
   'job <job>',
   'rules list',
   'rules targets [offset]',
+  'rules azure-add <project> <repository> <mode> <emails-comma-separated> <passes-json> --confirm',
   'rules enable <project> <author> <ruleVersion> [passes-json] --confirm',
   'rules configure <project> <author> <ruleVersion> <passes-json|default> --confirm',
   'rules disable|delete <project> <author> <ruleVersion> --confirm',
@@ -21,6 +22,9 @@ function parseRules(args: string[]): PrCommand {
     return { action: 'targets', offset: Number(first ?? 0) }
   }
   if (args.at(-1) !== '--confirm') throw new Error('更改规则前请先核对目标和发布权限，再明确传入 --confirm。')
+  if (operation === 'azure-add' && args.length === 8) {
+    return { action: 'azure-add', project: first, repository: second, mode: args[4], emails: args[5].split(','), plan: args[6], confirm: true }
+  }
   if (operation === 'local' && args.length === 5 && (first === 'on' || first === 'off')) {
     return { action: 'local-rule', enabled: first === 'on', version: second, confirm: true }
   }
@@ -53,7 +57,7 @@ async function main(args: string[]) {
   const port = Number(process.env.REVIEWFLOW_PORT || 5173)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口应为 1024–65535。')
   const response = await fetch(`http://127.0.0.1:${port}/api/pr-command`, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(input.action === 'azure-add' ? 120000 : 15000),
     headers: { 'X-ReviewFlow-Client': 'local', 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   })

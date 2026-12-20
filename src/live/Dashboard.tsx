@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
-import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
+import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, visibleInReviewList, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { ApprovalFilter } from '../ApprovalBadge'
 import { ReviewSelection } from '../ReviewRules'
@@ -71,7 +71,7 @@ function Hero({ items }: { items: WorkItem[] }) {
   const failed = current.state === 'failed'
   const ready = needsApproval(current)
   const checks = buildStatus(current.checks)
-  const state = pending ? '等你确认' : isRunning ? job!.stage : ready ? 'No findings · Need approval' : failed ? '本次执行需要检查' : current.state === 'local' ? 'Codex 已完成本地修改' : current.reviewReports ? '最近完成的评审' : current.summary ? 'Codex 最近完成' : '已同步到工作台'
+  const state = pending ? '等你确认' : isRunning ? job!.stage : ready ? 'No findings · Ready to sign off' : failed ? '本次执行需要检查' : current.state === 'local' ? 'Codex 已完成本地修改' : current.reviewReports ? '最近完成的评审' : current.summary ? 'Codex 最近完成' : '已同步到工作台'
   return <section className={`banner live-hero ${pending ? 'question-banner' : ''}`} aria-label="Codex 工作进展">
     <div className="hero-art" aria-hidden="true" />
     <div className="hero-copy">
@@ -191,7 +191,9 @@ export function Dashboard() {
     setFilters(previous => ({ ...previous, [scope]: { ...previous[scope], ...patch } }))
   }
   const tasks = scope === 'tasks'
-  const list = data.items.filter(item => tasks ? isWork(item) : item.kind === scope)
+  const activeOnly = scope === 'review' && data.settings.onlyAutoReviews
+  const scoped = data.items.filter(item => visibleInReviewList(item, data.settings))
+  const list = scoped.filter(item => tasks ? isWork(item) : item.kind === scope)
   const authors = reviewAuthors(list)
   const selected = authors.get(filter.person)
   const statuses = [...new Set(list.map(item => itemStatus(item)[1]))]
@@ -199,24 +201,24 @@ export function Dashboard() {
     const match = [item.title, label(item), item.source, findProject(data, item)?.slug, item.author, item.authorAccount, item.area, item.head].join(' ').toLowerCase()
     return match.includes(filter.text.trim().toLowerCase()) && (!filter.platform || item.platform === filter.platform) &&
       (!filter.person || (item.platform === 'local' ? 'local' : reviewAuthorKey(item)) === filter.person) && (!filter.status || itemStatus(item)[1] === filter.status) &&
-      (!filter.build || !item.detailsDeferred && buildStatus(item.checks) === filter.build) && (!filter.approvals || needsApproval(item)) && (filter.archived || activeItem(data, item))
+      (!filter.build || !item.detailsDeferred && buildStatus(item.checks) === filter.build) && (!filter.approvals || needsApproval(item)) && (!activeOnly && filter.archived || activeItem(data, item))
   }).sort((left, right) => (left.updated - right.updated) * (filter.asc ? 1 : -1))
   const eligible = scope === 'review' ? visible.filter(item => !manualReviewReason(item, findProject(data, item))) : []
   const picked = eligible.filter(item => selection.has(selectionKey(item)))
   const errors = data.projects.filter(project => project.enabled && project.syncError)
   const syncing = !!data.diagnostics.syncing.length
-  const pending = [filter.status, filter.build, filter.archived, filter.approvals].filter(Boolean).length
+  const pending = [filter.status, filter.build, !activeOnly && filter.archived, filter.approvals].filter(Boolean).length
   return <main className="container dashboard live-dashboard">
     <div className="page-heading"><h1>工作台</h1><div className="page-actions"><Jobs />
       {data.projects.length > 0 && <button title="同步所有已启用项目" className="btn small sync-now" disabled={busy || syncing} onClick={() => post('sync', {}, '已触发同步')}><RefreshCw size={15} className={syncing ? 'spin' : ''} /><span>同步</span></button>}
       {data.projects.length > 0 && <button className="btn primary small" onClick={() => tasks ? show({ kind: 'task' }) : show({ kind: 'project' })}><Plus size={16} />{tasks ? '本地任务' : '添加仓库'}</button>}
     </div></div>
     {!!errors.length && <button className="sync-error" onClick={() => go('repos')}><CircleAlert size={16} /><span>{errors[0].slug}：{errors[0].syncError}</span><strong>检查配置</strong></button>}
-    <Hero key={scope} items={data.items.filter(item => activeItem(data, item))} />
+    <Hero key={scope} items={(activeOnly ? list : scoped).filter(item => activeItem(data, item))} />
     <section className="panel workspace-list" aria-label="工作列表">
       <div className="list-bar"><div className="tabs" role="group" aria-label="工作分类">
         {scopes.map(({ id, name, icon: Icon }) => <button key={id} className={scope === id ? 'active' : ''} aria-pressed={scope === id} onClick={() => { choose([]); setScope(id) }}>
-          <Icon size={17} />{name}<span>{data.items.filter(item => activeItem(data, item) && (id === 'tasks' ? isWork(item) : item.kind === id)).length}</span>
+          <Icon size={17} />{name}<span>{scoped.filter(item => activeItem(data, item) && (id === 'tasks' ? isWork(item) : item.kind === id)).length}</span>
         </button>)}
       </div><div className="list-tools">
         <label className="search-box"><Search size={16} /><input ref={input} type="text" value={filter.text} onChange={event => update({ text: event.target.value })} onKeyDown={event => { if (event.key === 'Escape') update({ text: '' }) }} placeholder={tasks ? '搜索任务…' : '搜索 PR…'} aria-label="搜索工作项" />{filter.text ? <button onClick={() => update({ text: '' })} aria-label="清空搜索"><X size={14} /></button> : <kbd>/</kbd>}</label>
@@ -227,7 +229,7 @@ export function Dashboard() {
         ]} />}
         <Popup label="筛选" className="filter-menu" buttonClass={`btn small ${pending ? 'selected' : ''}`} trigger={<><ListFilter size={16} />筛选{pending || ''}</>}>
           {close => <><div className="filter-head"><strong>筛选</strong><button className="link" onClick={() => update(cleanFilter)}>重置</button></div>
-            <label className="checkbox-line"><input type="checkbox" checked={filter.archived} onChange={event => update({ archived: event.target.checked })} />包含已关闭或暂停的工作项</label>
+            {!activeOnly && <label className="checkbox-line"><input type="checkbox" checked={filter.archived} onChange={event => update({ archived: event.target.checked })} />包含已关闭或暂停的工作项</label>}
             {scope === 'review' && <label className="checkbox-line"><input type="checkbox" checked={filter.approvals} onChange={event => update({ approvals: event.target.checked })} />仅看待我批准的 PR</label>}
             <label>状态<Select label="状态" value={filter.status} onChange={status => update({ status })} options={['', ...statuses].map(value => ({ value, label: value || '全部状态' }))} /></label>
             {!tasks && <label>构建<Select label="构建" value={filter.build} onChange={build => update({ build })} options={[{ value: '', label: '全部构建' }, { value: 'failed', label: '失败' }, { value: 'running', label: '运行中' }, { value: 'passed', label: '通过' }, { value: 'none', label: '未运行' }]} /></label>}

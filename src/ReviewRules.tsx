@@ -70,7 +70,7 @@ function RuleDialog({ sources, rules, busy, change, connect, close, target, edit
       {!available.length ? <p>请先连接并启用 GitHub 或 Azure DevOps 仓库。</p> : <>
         {(target || editing) && repo ? <div className="rule-target">
           <span>仓库（Repo）</span><strong><ProviderIcon provider={repo.provider} size={17} />{repo.name}</strong>
-          <span>{target ? `PR #${target.number} 作者` : 'PR 作者'}</span><strong><UserRound size={16} />{repo.authors.find(option => option.value === author)?.label || author}</strong>
+          <span>{target ? `PR #${target.number} 作者` : 'PR 作者'}</span><strong><UserRound size={16} />{repo.authors.find(option => option.value === author)?.label || editing?.account || author}</strong>
         </div> : <>
           <label>仓库（Repo）<Select label="自动评审仓库" value={project} onChange={value => { setProject(value); setAuthor(''); setAttempted(false) }}
             options={[{ value: '', label: '选择仓库…' }, ...available.map(source => ({ value: source.id, label: `${source.name} · ${source.provider}` }))]} /></label>
@@ -126,7 +126,7 @@ export function ReviewRules(props: RuleProps) {
     {rules.length > 0 && <div role="list" aria-label="自动评审规则">{rules.map(rule => {
       const { project, author, enabled } = rule
       const repo = sources.find(source => source.id === project)
-      const name = repo?.authors.find(option => option.value === author)?.label || author
+      const name = repo?.authors.find(option => option.value === author)?.label || rule.account || author
       const target = `${repo?.name || project} · ${name}`
       return <div className="review-rule" role="listitem" key={`${project}:${author}`}>
         <strong>{repo && <ProviderIcon provider={repo.provider} size={17} />}<span>{repo?.name || project}</span></strong>
