@@ -5,8 +5,9 @@ import { Conversations, verifyLinkedTree } from './conversations'
 import { changedFiles, changesDigest, compare, fetchCommit, inspectTree, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
 import type { ClientFactory } from './providers'
 import { initialize, prId } from './providers/api'
-import { assertHead, once, publishTree } from './publish'
-import { commentToken, discussionToken, newComments, skipReason } from './reconcile'
+import { publishTree } from './publish'
+import { applyDecisions, discussionToken, mergeDecisions, planResponse, queueValidation, validationBatch } from './ownPr'
+import { completeReview, reviewSkipReason } from './reviewer'
 import { reviewPanel } from './review'
 import { identity } from './auth'
 import { Store } from './store'
@@ -19,20 +20,13 @@ function branchFor(item: WorkItem, project: Project) {
   return item.linkedBranch || `codex/reviewflow-${item.kind}-${item.number}-${hash(`${project.id}:${item.id}`).slice(0, 7)}`
 }
 
-function reviewBody(output: AssistantOutput) {
-  const summary = output.findings.some(finding => finding.reviewers) ? `汇总 ${output.findings.length} 条评审建议` : output.summary
-  return ['[ReviewFlow] 代码评审', summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
-}
-
-function decisionsFor(comments: Comment[], result: AssistantOutput) {
-  const decisions = new Map(result.decisions.map(entry => [entry.id, entry]))
-  if (comments.some(comment => !decisions.has(comment.id)) || decisions.size !== comments.length || result.decisions.length !== comments.length) {
-    throw new Error('评论判定不完整，未应用任何修改或发布回复。')
-  }
-  return comments.map(comment => {
-    const decision = decisions.get(comment.id)!
-    return { ...comment, decision: decision.action, reason: decision.reason, reply: decision.reply, deferred: false }
-  })
+function matchesWorkflow(job: TaskRun, item: WorkItem) {
+  if (job.itemKind && job.itemKind !== item.kind) return false
+  if (job.kind === 'review') return item.kind === 'review'
+  if (job.kind === 'validate' || job.focusComment) return item.kind === 'mine'
+  if (job.kind === 'implement') return isWork(item)
+  if (job.kind === 'edit') return item.kind === 'mine' || isWork(item)
+  return true
 }
 
 export class Worker {
@@ -48,6 +42,26 @@ export class Worker {
   }
 
   async idle() { await this.draining }
+
+  async loadReviewDetails(id: string) {
+    const item = this.store.get('item', id)
+    const project = item && this.store.get('project', item.project)
+    if (!item || !project?.enabled || item.closed || item.platform !== 'azure' || project.platform !== 'azure' || item.kind !== 'review') {
+      throw new InputError('请选择已启用仓库中的开放 Azure DevOps PR。', 409)
+    }
+    if (!item.detailsDeferred) return
+    const settings = this.store.settings
+    const client = this.clientFor(project, settings)
+    if (!client.reviewDetails) throw new InputError('此平台不支持按需读取 PR 详情。')
+    const details = await client.reviewDetails(item)
+    const latest = this.store.get('item', id)
+    const repo = this.store.get('project', project.id)
+    if (!latest || latest.closed || !repo?.enabled || latest.kind !== item.kind || latest.project !== item.project ||
+      latest.head !== item.head || latest.base !== item.base || latest.source !== item.source || latest.target !== item.target ||
+      latest.draft !== item.draft || latest.authorId !== item.authorId || repo.viewer !== project.viewer ||
+      identity(repo, this.store.settings) !== identity(project, settings)) throw new InputError('PR 或账号已变化，请刷新后重试。', 409)
+    if (latest.detailsDeferred) this.store.put('item', { ...latest, ...details, detailsDeferred: false })
+  }
 
   private async drain() {
     while (!this.stopping) {
@@ -72,7 +86,7 @@ export class Worker {
       if (job.kind !== 'review' || job.automatic === false || !['running', 'queued'].includes(job.state)) continue
       const item = this.store.get('item', job.item)
       const reason = item?.kind === 'review' && (job.state === 'queued' || item.lastJob === job.id) && item.head === job.head
-        ? skipReason(item, settings) : '工作项或代码版本已更新'
+        ? reviewSkipReason(item, settings) : '工作项或代码版本已更新'
       if (!reason) continue
       if (this.active?.job === job.id) this.active.controller.abort(new Superseded(reason))
       else this.finish(job, 'superseded', reason, { state: 'ignored' })
@@ -83,7 +97,7 @@ export class Worker {
     const job = this.store.get('run', id)
     if (!job || !['failed', 'cancelled'].includes(job.state)) throw new InputError('此作业不可重试。')
     const item = this.store.get('item', job.item)
-    if (!item || item.closed || job.head !== item.head || item.lastJob !== id) throw new InputError('工作项已更新，请查看新版本。')
+    if (!item || item.closed || job.head !== item.head || item.lastJob !== id || !matchesWorkflow(job, item)) throw new InputError('工作项已更新，请查看新版本。')
     this.store.transaction(() => {
       this.store.put('run', { ...job, automatic: job.kind === 'review' ? false : job.automatic, state: 'queued', stage: '等待重试', error: undefined, finished: undefined, started: undefined })
       this.store.put('item', { ...item, state: 'queued', note: '等待重试' })
@@ -116,19 +130,18 @@ export class Worker {
   private async execute(job: TaskRun, signal: AbortSignal) {
     const item = this.store.get('item', job.item)
     const project = item && this.store.get('project', item.project)
-    if (!item || !project?.enabled || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || job.kind === 'review' && item.kind !== 'review' || !this.store.get('project', item.origin)?.enabled) {
+    if (!item || !project?.enabled || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || !matchesWorkflow(job, item) || !this.store.get('project', item.origin)?.enabled) {
       this.finish(job, 'superseded', '工作项已经更新、停用或关闭')
       return
     }
     const settings = this.store.settings
-    const deferred = job.kind === 'answer' ? item.comments.filter(comment => comment.deferred && comment.incoming && !comment.resolved) : []
     const reviewing = job.kind === 'review' || job.kind === 'answer' && item.kind === 'review'
     const passes = reviewing ? activeReviewRule(item, settings)?.passes : undefined
     let reports: ReviewReport[] | undefined
-    const validation = job.kind === 'validate' || deferred.length > 0
-    const validating = deferred.length ? deferred : validation ? newComments(item).slice(0, 20) : []
+    const validating = validationBatch(item, job.kind)
+    const validation = validating !== undefined
     const writable = canEdit(project.mode) && item.kind !== 'review' && !item.fork && !item.draft
-    const commenting = canComment(project.mode) && project.platform !== 'local'
+    const commenting = !job.localOnly && canComment(project.mode) && project.platform !== 'local'
     const publishing = project.mode === 'publish' && project.platform !== 'local'
     const assertCurrent = () => {
       signal.throwIfAborted()
@@ -139,16 +152,16 @@ export class Worker {
         throw new Superseded('工作项或权限已变化，已停止旧任务。')
       }
       const rules = this.store.settings
-      if (job.automatic !== false && (job.kind === 'review' && skipReason(current, rules) || job.kind === 'edit' && !rules.autoFix || job.kind === 'implement' && !rules.autoImplement ||
+      if (job.automatic !== false && (job.kind === 'review' && reviewSkipReason(current, rules) || job.kind === 'edit' && !rules.autoFix || job.kind === 'implement' && !rules.autoImplement ||
         validation && !rules.autoValidate || item.kind === 'issue' && !rules.pullIssues || item.kind === 'task' && item.platform === 'azure' && !rules.pullTasks)) {
         throw new Superseded('当前工作项已不符合自动化规则。')
       }
-      if (identity(project, rules) !== identity(project, settings) || settings.autoFix && !rules.autoFix || settings.autoReply && !rules.autoReply ||
-        validation && !rules.autoValidate) {
+      if (identity(project, rules) !== identity(project, settings) ||
+        item.kind === 'mine' && job.kind !== 'chat' && (settings.autoFix && !rules.autoFix || settings.autoReply && !rules.autoReply || validation && !rules.autoValidate)) {
         throw new Error('执行期间自动化权限发生变化，已停止。请确认配置后重试。')
       }
       if (job.focusComment && (current.kind !== 'mine' || job.focusComment.version !== discussionToken(current, job.focusComment.id)) ||
-        validating.some(original => !current.comments.some(note => note.id === original.id && note.body === original.body && note.incoming && !note.resolved))) {
+        validating?.some(original => !current.comments.some(note => note.id === original.id && note.body === original.body && note.incoming && !note.resolved))) {
         throw new Superseded('评审意见已更新或解决，未按旧评论继续处理。')
       }
     }
@@ -167,6 +180,13 @@ export class Worker {
     let ownedChanges = false
     try {
       assertCurrent()
+      if (item.detailsDeferred) {
+        await this.loadReviewDetails(item.id)
+        assertCurrent()
+        const loaded = this.store.get('item', item.id)
+        if (!loaded || loaded.detailsDeferred || loaded.base !== item.base) throw new Superseded('PR 详情已变化，请重新同步。')
+        Object.assign(item, { description: loaded.description, checks: loaded.checks, comments: loaded.comments })
+      }
       const linked = validation || job.kind === 'chat' ? await this.conversations.resolve(item, project) : undefined
       const useLocalSource = linked && await revision(linked.cwd, item.base).catch(() => '') === item.base
       const source = useLocalSource ? linked.cwd : await sourceFor(project, this.store.home)
@@ -261,38 +281,19 @@ export class Worker {
       if (reviewing) {
         const result = await ask('review', false, job.input)
         assertCurrent()
-        const failures = reports?.filter(report => report.state === 'failed')
-        if (failures?.length) {
-          const reason = `${failures.map(reviewerName).join('、')} 评审失败，未发布或生成待批准标识。${failures[0].summary}`
-          return this.finish(job, 'failed', reason, { ...stats, reviewReports: reports, findings: result.findings })
-        }
         const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined
-        if (client) {
-          stage('核对 PR 最新提交')
-          try { await assertHead(client, item) } catch (error) {
-            assertCurrent()
-            this.refresh()
-            throw error
-          }
-          assertCurrent()
-        }
-        if (result.question) return wait(result, { reviewReports: reports, findings: result.findings })
-        reply([result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n'))
-        if (client && commenting && result.findings.length) {
-          await once(this.store, `review:${item.id}:${reviewToken(item)}`, marker => client.review(item, `${reviewBody(result)}\n\n${marker}`))
-          assertCurrent()
-        }
-        this.finish(job, 'done', result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings', {
-          ...stats, findings: result.findings, reviewed: reviewToken(item), summary: result.summary, reviewReports: reports,
-        })
-        return
+        const outcome = await completeReview({ store: this.store, item, client, commenting, stage, assertCurrent, refresh: this.refresh }, result, reports)
+        assertCurrent()
+        if (outcome.state === 'waiting') return wait(result, outcome.patch)
+        return this.finish(job, outcome.state, outcome.note, { ...stats, ...outcome.patch })
       }
       if (job.kind === 'chat' || job.kind === 'answer' && !writable && !validation) {
         const comments = job.focusComment ? item.comments.filter(comment => comment.id === job.focusComment!.id) : []
         const result = await ask(job.kind, false, job.input, comments)
         assertCurrent()
         if (result.question && !job.focusComment) return wait(result)
-        reply([result.summary, result.question].filter(Boolean).join('\n\n'))
+        const resultMessageId = reply([result.summary, result.question].filter(Boolean).join('\n\n'))
+        if (job.focusComment) this.store.put('run', { ...active, resultMessageId })
         this.finish(job, 'done', dirtyAtStart ? '本地改动已保留' : '已答复', { ...stats, summary: item.summary || result.summary,
           state: item.linked && work ? 'linked' : dirtyAtStart ? 'local' : 'done' })
         return
@@ -303,17 +304,11 @@ export class Worker {
       if (validation) {
         if (!validating.length) return this.finish(job, 'done', '没有新的评论')
         const result = await ask('validate', false, job.input, validating)
-        decisions = decisionsFor(validating, result)
-        const unclear = decisions.find(comment => comment.decision === 'ask')
+        const plan = planResponse(validating, result, writable && settings.autoFix)
+        decisions = plan.decisions
         summary = result.summary
-        const current = this.store.get('item', item.id)!
-        const merged = current.comments.map(comment => {
-          const decision = decisions.find(value => value.id === comment.id && value.body === comment.body)
-          return decision ? { ...decision, deferred: true } : comment
-        })
-        if (result.question || unclear) return wait({ ...result, question: result.question || unclear?.reason || '请确认评审意见的处理方式。' }, { comments: merged })
-        const fixes = decisions.filter(comment => comment.decision === 'fix')
-        instruction = writable && settings.autoFix && fixes.length ? `只落实以下已验证的建议：${JSON.stringify(fixes.map(({ location, reason }) => ({ location, reason })))}` : ''
+        if (plan.question) return wait({ ...result, question: plan.question }, { comments: mergeDecisions(this.store.get('item', item.id)!, decisions, true) })
+        instruction = plan.instruction
         reply(summary)
       }
       let changed = false
@@ -369,28 +364,19 @@ export class Worker {
         return
       }
       if (decisions.length) {
-        for (const comment of decisions) {
-          if (comment.decision === 'fix') comment.applied = changed
-          if (commenting && settings.autoReply && comment.decision === 'reply' && comment.reply?.trim()) {
-            const client = this.clientFor(project, settings)
-            await assertHead(client, published ? { ...item, head: published.sha } : item)
-            assertCurrent()
-            await once(this.store, `reply:${item.id}:${comment.id}:${hash(comment.body)}`, marker => client.reply(item, comment, `[ReviewFlow] ${comment.reply}\n\n${marker}`))
-            comment.published = true
-          }
-        }
+        const client = commenting && settings.autoReply ? this.clientFor(project, settings) : undefined
+        await applyDecisions(this.store, published ? { ...item, head: published.sha } : item, decisions, changed, client, assertCurrent)
+        assertCurrent()
       }
       const latest = this.store.get('item', item.id)!
-      const comments = latest.comments.map(comment => decisions.find(value => value.id === comment.id && value.body === comment.body) ?? comment)
+      const comments = mergeDecisions(latest, decisions)
       const note = published ? '已更新远端 PR' : changed ? '变更已保存在本地' : job.kind === 'validate' ? '已验证评论' : '处理完成，未修改文件'
       this.finish(job, 'done', note, { ...stats, comments, summary, checkResult: verification || undefined, state: changed && !published ? 'local' : 'done',
         source: work ? branch : item.source, fixToken: job.kind === 'edit' || job.kind === 'answer' ? published?.sha || item.head : item.fixToken,
         ...(published ? { head: published.sha, updated: Date.now() } : {}),
       })
       const saved = this.store.get('item', item.id)
-      if (validation && saved && saved.state !== 'queued' && newComments(saved).length) {
-        this.store.enqueue(saved, 'validate', `${saved.head}:${commentToken(newComments(saved))}`)
-      }
+      if (validation && saved && saved.state !== 'queued') queueValidation(this.store, saved)
     } catch (error) {
       if (signal.reason instanceof Superseded) this.finish(job, 'superseded', signal.reason.message, { state: 'ignored' })
       else this.finish(job, signal.aborted ? 'cancelled' : error instanceof Superseded ? 'superseded' : 'failed', signal.aborted ? '已取消并保留工作树' : messageOf(error))

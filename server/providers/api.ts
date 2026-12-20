@@ -11,7 +11,8 @@ export interface Feed {
 }
 
 export interface PlatformClient {
-  sync: (project: Project, settings: Settings) => Promise<Feed>
+  sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>) => Promise<Feed>
+  reviewDetails?: (item: WorkItem) => Promise<Pick<WorkItem, 'description' | 'comments' | 'checks' | 'updated'>>
   checkHead: (item: WorkItem) => Promise<string>
   review: (item: WorkItem, body: string) => Promise<void>
   reply: (item: WorkItem, comment: Comment, body: string) => Promise<void>

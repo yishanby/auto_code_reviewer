@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
-import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewBatchLimit, reviewRequest, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
+import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { ApprovalFilter } from '../ApprovalBadge'
 import { ReviewSelection } from '../ReviewRules'
@@ -8,7 +8,7 @@ import { BuildState, Empty, Popup, Select } from '../ui'
 import { active, activeItem, elapsedTime, findProject, jobFor, useLive, type Scope } from './client'
 import { Association, Choices, Initials, ItemActions, itemStatus, OriginalLink, SourceIcon } from './Common'
 import { ApprovalShortcut, ReviewStatus } from './Approval'
-import { authorLabel, AuthorReview, AuthorSummary, PrReviewRule, reviewAuthors } from './ReviewAuthors'
+import { authorLabel, AuthorReview, AuthorSummary, PrReviewRule } from './ReviewAuthors'
 
 const scopes = [
   { id: 'mine', name: '我的 PR', icon: GitPullRequest },
@@ -131,7 +131,7 @@ function Row({ item, selectAuthor, checked, toggle, full }: { item: WorkItem; se
       <td className="priority-cell">{item.priority ? <span className={`priority p${item.priority}`}>P{item.priority}</span> : '—'}</td>
       <td className="task-pr"><Association item={item} /></td>
     </> : <>
-      <td><button className="cell-action" title="查看构建与检查" onClick={event => { event.stopPropagation(); open(item, 'checks') }}><BuildState build={buildStatus(item.checks)} /></button></td>
+      <td><button className="cell-action" title="查看构建与检查" onClick={event => { event.stopPropagation(); open(item, 'checks') }}>{item.detailsDeferred ? '点击加载' : <BuildState build={buildStatus(item.checks)} />}</button></td>
       <td className="person-cell">{item.kind === 'mine' ? <button className="avatars cell-action" aria-label={`审批人 ${item.approvals.join('、') || '无'}`} onClick={event => { event.stopPropagation(); open(item, 'approval') }}>
         {item.approvals.length ? item.approvals.slice(0, 3).map((name, index) => <span className="reviewer" key={`${name}-${index}`}><Initials name={name} /><i><Check size={8} strokeWidth={3} /></i></span>) : <span className="dash">—</span>}
         {item.approvals.length > 3 && `+${item.approvals.length - 3}`}
@@ -139,7 +139,7 @@ function Row({ item, selectAuthor, checked, toggle, full }: { item: WorkItem; se
         aria-label={`筛选 ${authorLabel(item)} 的 PR${automatic ? '，此仓库已开启自动评审' : ''}`} onClick={event => { event.stopPropagation(); selectAuthor(author) }}>
         <Initials name={item.author} /><span>{item.author}</span>
       </button><PrReviewRule item={item} compact /></div> : <span className="author"><Initials name={item.author} />{!local && <span>{item.author}</span>}</span>}</td>
-      <td className="comments-cell"><button className={`comment-count cell-action ${item.question ? 'unread' : ''}`} aria-label={`${label(item)} ${findings} 条${local ? '建议' : '评论'}`} onClick={event => { event.stopPropagation(); open(item, local ? 'summary' : 'comments') }}><MessageSquare size={16} />{findings}</button></td>
+      <td className="comments-cell"><button className={`comment-count cell-action ${item.question ? 'unread' : ''}`} aria-label={item.detailsDeferred ? `加载 ${label(item)} 评论` : `${label(item)} ${findings} 条${local ? '建议' : '评论'}`} onClick={event => { event.stopPropagation(); open(item, local ? 'summary' : 'comments') }}><MessageSquare size={16} />{item.detailsDeferred ? '…' : findings}</button></td>
     </>}
     <td className="updated-cell"><time title={new Date(item.updated).toLocaleString()}>{item.updated ? timeAgo(item.updated, time) : '—'}</time></td>
     <td><ItemActions item={item} /></td>
@@ -199,7 +199,7 @@ export function Dashboard() {
     const match = [item.title, label(item), item.source, findProject(data, item)?.slug, item.author, item.authorAccount, item.area, item.head].join(' ').toLowerCase()
     return match.includes(filter.text.trim().toLowerCase()) && (!filter.platform || item.platform === filter.platform) &&
       (!filter.person || (item.platform === 'local' ? 'local' : reviewAuthorKey(item)) === filter.person) && (!filter.status || itemStatus(item)[1] === filter.status) &&
-      (!filter.build || buildStatus(item.checks) === filter.build) && (!filter.approvals || needsApproval(item)) && (filter.archived || activeItem(data, item))
+      (!filter.build || !item.detailsDeferred && buildStatus(item.checks) === filter.build) && (!filter.approvals || needsApproval(item)) && (filter.archived || activeItem(data, item))
   }).sort((left, right) => (left.updated - right.updated) * (filter.asc ? 1 : -1))
   const eligible = scope === 'review' ? visible.filter(item => !manualReviewReason(item, findProject(data, item))) : []
   const picked = eligible.filter(item => selection.has(selectionKey(item)))

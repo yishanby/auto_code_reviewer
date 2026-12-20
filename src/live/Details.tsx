@@ -275,12 +275,20 @@ function Approvals({ item }: { item: WorkItem }) {
 export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; approval?: ApprovalPreview }) {
   const { data, show, open } = useLive()
   const project = findProject(data, item)
+  const [loadError, setLoadError] = useState('')
+  useEffect(() => {
+    if (!item.detailsDeferred || item.closed || !project?.enabled) return
+    let live = true
+    setLoadError('')
+    request('review-details', { item: item.id }).catch(error => { if (live) setLoadError(errorMessage(error)) })
+    return () => { live = false }
+  }, [item.id, item.head, item.base, item.detailsDeferred, item.closed, project?.enabled])
   const hasTree = !!linkedTree(data, item)
   const remote = !isWork(item) && item.platform !== 'local'
   const title = project?.slug || item.area || '等待关联'
   const panels = [
     { id: 'summary', name: isWork(item) ? '任务详情' : '概览', icon: CodeXml },
-    ...(remote ? [{ id: 'comments', name: `评论 ${item.comments.length}`, icon: MessageSquare }, { id: 'checks', name: '检查', icon: buildStatus(item.checks) === 'failed' ? CircleAlert : CheckCheck }, { id: 'approval', name: `审批 ${item.approvals.length}`, icon: UserRoundCheck }] : []),
+    ...(remote ? [{ id: 'comments', name: `评论 ${item.detailsDeferred ? '…' : item.comments.length}`, icon: MessageSquare }, { id: 'checks', name: '检查', icon: buildStatus(item.checks) === 'failed' ? CircleAlert : CheckCheck }, { id: 'approval', name: `审批 ${item.approvals.length}`, icon: UserRoundCheck }] : []),
     ...(hasTree || tab === 'changes' ? [{ id: 'changes', name: '工作树', icon: GitBranch }] : []),
     { id: 'chat', name: 'Codex 对话', icon: Sparkles },
   ]
@@ -291,7 +299,11 @@ export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; app
     </div>
     <div className="detail-tabs" role="group" aria-label="工作项详情">{panels.map(({ id, name, icon: Icon }) => <button key={id} aria-pressed={tab === id} className={`${tab === id ? 'active' : ''} ${id === 'checks' && buildStatus(item.checks) === 'failed' ? 'failed' : ''}`} onClick={() => open(item, id as Tab)}><Icon size={14} />{name}</button>)}</div>
     <AccessNote item={item} />
-    {tab === 'chat' ? <Chat item={item} /> : <div key={tab} className="drawer-body">
+    {item.detailsDeferred && tab !== 'changes' ? <div className="drawer-body">
+      {item.closed || !project?.enabled ? <Empty title="已关闭或暂停，详情未加载" /> : loadError
+        ? <div role="alert" className="sync-error">{loadError}</div>
+        : <div role="status" className="info-strip"><LoaderCircle className="spin" />正在加载 PR 详情、评论和检查…</div>}
+    </div> : tab === 'chat' ? <Chat item={item} /> : <div key={tab} className="drawer-body">
       {tab === 'summary' && <Summary item={item} />}
       {tab === 'comments' && <Comments item={item} />}
       {tab === 'checks' && <Checks item={item} />}

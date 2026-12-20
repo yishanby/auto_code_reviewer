@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "node --import tsx server/main.ts --dev",
+    "api": "node --import tsx server/main.ts --api-only",
+    "cli": "node --import tsx server/cli.ts",
     "check": "tsc --noEmit",
     "build": "npm run check && vite build",
     "start": "node --import tsx server/main.ts",

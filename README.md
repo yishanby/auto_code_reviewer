@@ -16,6 +16,57 @@ npm start
 
 正式界面不生成假进度。右上角「本地 Codex」菜单可进入独立演示版（`?demo=1`），原型记录只保存在浏览器，与正式数据库和远端完全分离。
 
+## Agent 与命令行
+
+已有 `npm start` 或 `npm run dev` 实例时直接使用 CLI。无需界面时，安装依赖后单独运行 `npm run api`，不需要构建前端。**三种启动方式只选一种**。API 模式同样会加载已有仓库、同步规则和自动化权限，并非只读沙箱。首次连接仓库和授权仍可使用工作台。
+
+CLI 仅连接本机 `127.0.0.1`，端口通过 `REVIEWFLOW_PORT` 与服务保持一致。使用 `npm run --silent cli --` 或 `node --import tsx server/cli.ts`，成功时 stdout 为单个 JSON，调用失败时 stderr 为 JSON，退出码非零。
+
+```powershell
+npm run --silent cli -- list review
+npm run --silent cli -- list mine
+# 用列表中的 id 读取选定的 PR
+$pr = npm run --silent cli -- show $itemId | ConvertFrom-Json
+# 他人 PR 或本地代码：发起一次只读评审
+$run = npm run --silent cli -- review $pr.id $pr.version | ConvertFrom-Json
+npm run --silent cli -- job $run.job
+# 自己的 PR：先 show，再用返回的评论 id 只读复核
+$mine = npm run --silent cli -- show $myItemId | ConvertFrom-Json
+npm run --silent cli -- recheck $mine.id $mine.version $commentId
+```
+
+- `list review|mine [offset]` 每页最多 50 条，下一页传 `nextOffset`，为 `null` 时结束。`show` 读取已同步的数据；`detailsDeferred: true` 表示检查尚未加载，不表示检查通过。
+- `review` 和 `recheck` 使用 `show` 的版本标识，版本过期时重新读取并确认目标。返回 `job` 只表示已提交；用 `job <编号>` 查询 `state`、`stage`、`question` 和 `result`。`current: false` 表示已不是当前作业。调用超时先核对 `show` 的 `lastJob`，不要盲目重试。
+- 两个命令都会使用已配置的模型并写入本机队列和历史，不推送、不发评论、不批准。`review` 的结果会更新工作台中该版本的评审状态，不会另行触发同版本自动评审；`recheck` 不更改已有评论判定。其他已授权自动化照常运行。
+
+`server/reviewer.ts` 处理评审调度、远端版本复核与评审结果发布；`server/ownPr.ts` 处理自己 PR 的评论验证、修复决策和回复。两者共用 `Worker` 的串行队列、工作树与执行检查。CLI 通过 `POST /api/pr-command` 调用 `server/prCommands.ts`，复用工作台的 `Service`，不直接打开 SQLite 或启动第二个 Worker。
+
+### CLI 自动评审规则与 Skill
+
+项目级 [reviewflow-review Skill](.agents/skills/reviewflow-review/SKILL.md) 提供查找 PR、单次评审、跟踪作业、只读复核和规则管理流程。让支持 `.agents/skills` 的 Agent 在本仓库加载它，例如：「用 reviewflow-review 查看指定 PR 的评审结果，不启动新评审」。不需要 MCP。使用已运行的服务；若服务早于本次更新启动，先等作业结束再重启。
+
+```powershell
+node --import tsx server/cli.ts rules list
+node --import tsx server/cli.ts rules targets
+# $itemId 来自 list review。先检查仓库、作者键、模型和 canComment。
+$rule = (node --import tsx server/cli.ts show $itemId | ConvertFrom-Json).rule
+$rule
+```
+
+`rules targets [offset]` 每页最多 50 个已同步的仓库和作者组合，按 `nextOffset` 翻页。`rules list` 包含已停用的规则和本地 Git 全局开关。规则使用 `rule.version`，不是 PR 的 `version`。写入必须明确传 `--confirm`；规则或仓库权限变化后需重新读取并确认。
+
+| 子命令（接在 `node --import tsx server/cli.ts` 后） | 效果 |
+| --- | --- |
+| `rules enable <project> <author> <version> [passes-json] --confirm` | 新建或启用，省略分工保留原方案 |
+| `rules configure <project> <author> <version> <passes-json或default> --confirm` | 更改已有规则的分工，不改变开关；`default` 恢复默认 Codex |
+| `rules disable <project> <author> <version> --confirm` | 停用但保留分工 |
+| `rules delete <project> <author> <version> --confirm` | 移除规则，保留评审历史 |
+| `rules local on/off <local.version> --confirm` | 对所有本地 Git 项目开启或关闭自动评审，取 `rules list` 中 `local.version` |
+
+`passes-json` 是单个 JSON 数组参数，例如 `'[{"reviewer":"astra","model":"gpt-6.3-astra","focus":"correctness"}]'`。角色为 `astra`、`neon`、`opus`，维度为 `correctness`、`performance`、`regression`，角色和维度分别不得重复。
+
+**与单次 `review` 不同，启用规则可能立即触发评审，并在 `canComment: true` 时向平台发评论。** 范围是指定作者在该仓库的当前及后续符合条件的 PR。规则变更会触发服务同步，其他已授权自动化仍会运行。确认范围后可执行 `node --import tsx server/cli.ts rules enable $rule.project $rule.author $rule.version --confirm`，随后用 `rules list` 核对。规则保存成功不代表评审已经完成。
+
 ## 第一次试用
 
 1. 空工作台可点击「用样例运行一次真实评审」，在数据目录中创建一个小型 Git 样例，调用实际的 Codex CLI。会使用所选模型的额度。这个样例不访问外部代码平台。
@@ -42,6 +93,7 @@ npm start
 
 ## 选择评审范围
 
+- **大型 Azure DevOps 仓库**：活跃 PR 超过 600 个时仍同步完整列表。自己的 PR、匹配自动评审规则和已有作业的 PR 同步详情，其余在打开或执行评审时加载完整描述、评论与检查。未加载的检查不参与构建筛选；状态字段缺失按未设置处理。
 - **筛选**：「我的评审」可按创建人跨仓库筛选，也可以点击行中的作者名。筛选不会触发评审。GitHub 按账号、ADO 按用户 ID 区分，显示名相同不会互相授权。
 - **评审一次**：在详情中点击「评审一次」，或勾选多条后点击 `Review`。全选仅包括当前筛选结果中可评审的项目（一次最多 100 条），跳过草稿、已关闭、处理中或等待答复的项目。已完成的版本可以显式重评。提交时重新检查版本，按队列串行执行；不创建长期规则。
 - **持续评审**：从 PR 行或详情点「添加自动评审」，核对仓库和作者后点「添加并开启」。也可在「自动化规则 → 我的评审」先选仓库，再从该仓库同步过的 PR 作者中选择。同步或 Webhook 发现匹配的新 PR、新提交、强推或更换目标分支时，立即撤下旧结论与待批准标识，停止旧版自动评审并把最新版本加入队列。评审结束还会核对远端版本；不一致时丢弃结果、唤醒同步。标题、描述、评论、构建、审批变化和重复事件不重跑。

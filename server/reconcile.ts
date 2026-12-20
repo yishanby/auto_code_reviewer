@@ -1,15 +1,9 @@
-import { autoReviews, buildStatus, canEdit, isWork, label, reviewBlocker, reviewToken, type Comment, type Project, type Settings, type WorkItem } from '../shared/model'
+import { canEdit, isWork, label, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
+import { queueMaintenance } from './ownPr'
+import { queueReview, reviewSkipReason } from './reviewer'
 import type { Feed } from './providers/api'
-import { hash, InputError } from './system'
+import { InputError } from './system'
 import { Store } from './store'
-
-export const newComments = (item: WorkItem) => item.comments.filter(comment => comment.incoming && !comment.resolved && !comment.decision)
-export const commentToken = (comments: Comment[]) => hash(JSON.stringify(comments.map(comment => [comment.id, comment.updated, comment.body]).sort()))
-export function discussionToken(item: WorkItem, id: string) {
-  const selected = item.comments.find(comment => comment.id === id && comment.incoming && !comment.resolved)
-  if (!selected) return ''
-  return commentToken(selected.thread ? item.comments.filter(comment => comment.thread === selected.thread) : [selected])
-}
 
 const same = (left?: string, right?: string) => !!left && left.toLowerCase() === right?.toLowerCase()
 
@@ -27,13 +21,6 @@ function cancelPending(store: Store, id: string, reason: string) {
   for (const run of store.rows('run')) {
     if (run.item === id && run.state === 'queued') store.put('run', { ...run, state: 'superseded', finished: Date.now(), stage: reason })
   }
-}
-
-export function skipReason(pr: WorkItem, settings: Settings) {
-  const blocker = reviewBlocker(pr)
-  if (blocker) return blocker
-  if (pr.kind === 'review' && !autoReviews(pr, settings)) return pr.platform === 'local' ? '未开启本地自动评审' : '该仓库未开启此作者的自动评审'
-  return ''
 }
 
 export function ingestPr(store: Store, remote: WorkItem, project: Project) {
@@ -64,9 +51,9 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
     }
   }
   const settings = store.settings
-  const trial = !previous && project.sample && item.platform === 'local' && item.kind === 'review'
+  const trial = !previous && !!project.sample && item.platform === 'local' && item.kind === 'review'
   const blocker = reviewBlocker(item)
-  const reason = trial ? blocker : skipReason(item, settings)
+  const reason = item.kind === 'review' && !trial ? reviewSkipReason(item, settings) : blocker
   const reviewed = item.reviewed === reviewToken(item) && Array.isArray(item.findings)
   if (item.state === 'ignored' && !blocker && (reviewed || !reason)) {
     item.state = reviewed ? 'done' : 'idle'
@@ -86,26 +73,8 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
   store.put('item', item)
   if (!previous || changed || (!previous.draft && item.draft)) store.message(item.session, 'event', `${label(item)} · ${reason || (previous ? '更新代码' : '同步到工作台')}`, item.head)
   if (reason || item.state === 'waiting' || item.state === 'running') return
-  if (item.kind === 'review') {
-    const key = item.reviewRound ? `${reviewToken(item)}:${item.reviewRound}` : reviewToken(item)
-    if (!reviewed && item.state !== 'queued') store.enqueue(item, 'review', key, '', !trial)
-    return
-  }
-  const incoming = newComments(item)
-  if (settings.autoValidate && incoming.length) {
-    store.enqueue(item, 'validate', `${item.head}:${commentToken(incoming)}`)
-  } else if (canEdit(project.mode) && !item.fork && settings.autoFix && (item.conflict || buildStatus(item.checks) === 'failed')) {
-    if (item.fixToken === item.head) {
-      if (item.state !== 'queued' && item.state !== 'local') {
-        const question = '已尝试自动修复，但平台检查仍未通过。请补充处理要求，我不会重复推送。'
-        store.put('item', { ...item, state: 'waiting', question, note: '等待处理建议' })
-        store.message(item.session, 'codex', question, item.head)
-      }
-    } else {
-      const details = item.conflict ? '存在合并冲突。只分析冲突并说明需要的决策，不执行 Git 合并。' : '构建失败。根据检查结果定位原因，在证据不足时先提问，不猜测。'
-      store.enqueue(item, 'edit', `checks:${item.head}`, details)
-    }
-  }
+  if (item.kind === 'review') queueReview(store, item, trial)
+  else if (item.kind === 'mine') queueMaintenance(store, item, project, settings)
 }
 
 function setTarget(store: Store, task: WorkItem, project: Project, reason: string) {

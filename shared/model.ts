@@ -124,6 +124,7 @@ export interface WorkItem {
   added?: number
   removed?: number
   checks: Check[]
+  detailsDeferred?: boolean
   approvals: string[]
   myApproval?: 'approved' | 'previous' | 'pending' | 'changes' | 'unknown'
   requested: string[]
@@ -184,6 +185,7 @@ export interface TaskRun {
   id: string
   kind: JobKind
   item: string
+  itemKind?: Kind
   session: string
   head: string
   input: string
@@ -195,6 +197,8 @@ export interface TaskRun {
   error?: string
   thread?: string
   automatic?: boolean
+  localOnly?: boolean
+  resultMessageId?: number
   focusComment?: { id: string; version: string }
 }
 
@@ -263,6 +267,18 @@ export function reviewAuthorKey(item: WorkItem) {
   if (item.kind !== 'review' || item.platform === 'local') return ''
   const account = (item.authorId || (item.platform === 'github' ? item.author : '')).trim().toLowerCase()
   return account && account !== 'unknown' ? `${item.platform}:${account}` : ''
+}
+
+export function reviewAuthors(items: WorkItem[], byProject = false) {
+  const authors = new Map<string, WorkItem>()
+  for (const item of items) {
+    const author = reviewAuthorKey(item)
+    if (!author) continue
+    const key = byProject ? `${item.project}:${author}` : author
+    const current = authors.get(key)
+    if (!current || current.closed && !item.closed || !!current.closed === !!item.closed && current.updated < item.updated) authors.set(key, item)
+  }
+  return authors
 }
 
 export function activeReviewRule(item: WorkItem, settings: Settings) {

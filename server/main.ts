@@ -7,10 +7,11 @@ import { dataHome, messageOf, privateDirectory } from './system'
 import type { ViteDevServer } from 'vite'
 
 const dev = process.argv.includes('--dev')
+const apiOnly = process.argv.includes('--api-only')
 const portArg = process.argv.indexOf('--port')
 const port = Number(portArg < 0 ? process.env.REVIEWFLOW_PORT || 5173 : process.argv[portArg + 1])
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口应为 1024–65535。')
-if (!dev && !existsSync('dist/index.html')) throw new Error('请先执行 npm run build。')
+if (!dev && !apiOnly && !existsSync('dist/index.html')) throw new Error('请先执行 npm run build。')
 
 const lockPath = join(privateDirectory(dataHome), 'service.lock')
 if (existsSync(lockPath)) {
@@ -30,7 +31,7 @@ process.once('exit', () => {
 const store = new Store(dataHome)
 const service = new Service(store)
 let vite: ViteDevServer | undefined
-const server = httpServer(service, dev ? () => vite!.middlewares : undefined)
+const server = httpServer(service, dev ? () => vite!.middlewares : undefined, apiOnly)
 if (dev) {
   const { createServer } = await import('vite')
   vite = await createServer({ server: { middlewareMode: true, hmr: { server }, cors: false }, appType: 'spa' })

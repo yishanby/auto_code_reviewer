@@ -133,7 +133,11 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
       ] },
       { id: 9, status: 'fixed', comments: [{ id: 2, content: 'resolved', author: reviewer, commentType: 'text' }] },
     ] }
-    if (path.includes('/statuses?')) return { value: [{ context: { name: 'lint' }, state: 'succeeded' }] }
+    if (path.includes('/statuses?')) return { value: [
+      { context: { name: 'lint' }, state: 'succeeded' },
+      { context: { name: 'policy' }, description: 'No status reported' },
+      { context: { name: 'scan' }, state: null },
+    ] }
     if (path.includes('/builds?')) return { value: [
       { id: 55, definition: { id: 2, name: 'ci' }, status: 'completed', result: 'failed' },
       { id: 44, definition: { id: 2, name: 'ci' }, status: 'completed', result: 'succeeded' },
@@ -157,7 +161,10 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   await assert.rejects(client.checkHead({ ...item, target: 'other' }), /目标分支/)
   assert.deepEqual(item.approvals, ['Taylor'])
   assert.equal(buildStatus(item.checks), 'failed')
-  assert.equal(item.checks.length, 2)
+  assert.deepEqual(item.checks.map(check => [check.name, check.status]), [
+    ['ci', 'failed'], ['lint', 'passed'], ['policy', 'none'], ['scan', 'none'],
+  ])
+  assert.equal(item.checks[2].detail, 'No status reported')
   assert.equal(item.comments.length, 2)
   assert.equal(item.comments[0].location, '/app.ts:45')
   assert.equal(item.comments[1].incoming, false)
@@ -173,6 +180,41 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   assert.match(writes[0].path, /threads\/6\/comments/)
   assert.match(writes[1].path, /threads\?/)
   assert.deepEqual((writes[2].body as { workItemRefs: unknown }).workItemRefs, [{ id: '1234' }])
+})
+
+test('Azure: sync reads beyond 600 active PRs and fetches overlapping page entries only once', async () => {
+  const config = { ...settings, pullTasks: false, reviewRules: [{ project: azureRepo.id, author: 'azure:watched', enabled: true }] }
+  const ids = Array.from({ length: 704 }, (_, i) => i + 1)
+  ids.splice(500, 0, 500)
+  const entry = (number: number) => ({
+    ...adoPull, pullRequestId: number,
+    createdBy: number === 1 ? person : number === 500 ? { id: 'watched' } : reviewer,
+  })
+  const details: number[] = []
+  const mock: Transport = async path => {
+    if (path.includes('/connectionData?')) return { authenticatedUser: person }
+    if (path.includes('repositories/console?')) return { id: 'repo-guid', project: { id: 'project-guid' } }
+    if (path.includes('searchCriteria.status=active')) {
+      const params = new URL(path, 'https://dev.azure.com').searchParams
+      const start = Number(params.get('$skip'))
+      return { value: ids.slice(start, start + Number(params.get('$top'))).map(entry) }
+    }
+    const match = path.match(/\/pullrequests\/(\d+)\?/)
+    if (!match) return { value: [] }
+    const number = Number(match[1])
+    details.push(number)
+    return { ...entry(number), description: 'Full description' }
+  }
+  const client = azure(azureRepo, config, mock)
+  const result = await client.sync(azureRepo, config, new Set([`${azureRepo.id}:pr:704`]))
+  assert.deepEqual(details, [1, 500, 704])
+  assert.deepEqual(result.prs.map(item => item.number), [...new Set(ids)])
+  const deferred = result.prs[1]
+  assert.equal(deferred.detailsDeferred, true)
+  const synced = azure(result.project, config, mock)
+  assert.ok(synced.reviewDetails)
+  assert.equal((await synced.reviewDetails(deferred)).description, 'Full description')
+  await assert.rejects(synced.reviewDetails({ ...deferred, head: 'a'.repeat(40) }), /已变化/)
 })
 
 test('identity selection never shares credential aliases implicitly across providers', () => {

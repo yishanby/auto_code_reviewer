@@ -1,5 +1,7 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createHmac, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -8,6 +10,7 @@ import { type AddressInfo } from 'node:net'
 import { Store } from '../server/store'
 import { Service } from '../server/service'
 import { httpServer } from '../server/http'
+import { prCommand } from '../server/prCommands'
 import { git, inspectTree, localReview, release, validateRoot } from '../server/git'
 import { sampleSource } from '../server/sample'
 import { reconcile } from '../server/reconcile'
@@ -309,6 +312,30 @@ test('a linked clean checkout needs no managed worktree for repeated read-only c
   await assert.rejects(service.conversations.candidates('other'), /只能为/)
 })
 
+test('deferred Azure details preserve local work and reject an obsolete PR version', async context => {
+  const repo = project({ platform: 'azure', slug: 'org/team/project' })
+  const row = review(repo, { detailsDeferred: true })
+  const { service, store } = setup(context, async () => answer(), {
+    ...mockProvider,
+    async reviewDetails() {
+      return { description: 'Full PR', comments: [], checks: [{ name: 'ci', status: 'failed' }], updated: 123 }
+    },
+  })
+  reconcile(store, [feed(repo, [row])])
+  const pending = service.worker.loadReviewDetails(row.id)
+  const changed = { ...row, head: 'e'.repeat(40) }
+  reconcile(store, [feed(repo, [changed])])
+  await assert.rejects(pending, /已变化/)
+  assert.equal(store.get('item', row.id)?.detailsDeferred, true)
+  await service.worker.loadReviewDetails(row.id)
+  const loaded = store.get('item', row.id)!
+  assert.equal(loaded.description, 'Full PR')
+  assert.equal(loaded.head, changed.head)
+  assert.equal(loaded.checks[0].status, 'failed')
+  assert.equal(loaded.detailsDeferred, false)
+  assert.equal(store.rows('run').length, 0)
+})
+
 test('HTTP integration: local-only API, signed webhook wakeups, validation, snapshot and project modes', async context => {
   const { service, store } = setup(context, async () => answer())
   const server = httpServer(service)
@@ -438,6 +465,142 @@ test('model checks use a disposable example without PR data, history, credential
   assert.equal(store.rows('run').length, 0)
   assert.equal(store.rows('tree').length, 0)
   assert.equal(store.messages().length, 1)
+})
+
+async function startCli(context: TestContext, service: Service) {
+  const server = httpServer(service, undefined, true)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  context.after(() => { server.close() })
+  const { port } = server.address() as AddressInfo
+  const cli = async (...args: string[]) => {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', 'server/cli.ts', ...args],
+      { env: { ...process.env, REVIEWFLOW_PORT: String(port) } })
+    assert.equal(stderr, '')
+    return JSON.parse(stdout)
+  }
+  return { port, cli }
+}
+
+test('CLI rules require a confirmed repository and author, reuse review scheduling and preserve disabled plans', async context => {
+  const calls: string[] = []
+  const prs: WorkItem[] = []
+  const { service, store } = setup(context, async request => {
+    calls.push(request.item.id)
+    assert.equal(request.writable, false)
+    return answer()
+  }, { ...mockProvider, async sync(repo) { return feed(repo, prs) } })
+  const path = await sampleSource(store.home)
+  const repo = project({ path })
+  const { head, base } = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  const pr = review(repo, { head, base, author: 'Twin', authorId: 'account-one' })
+  prs.push(pr, { ...pr, id: 'another', authorId: 'account-two' }, { ...pr, id: 'mine', kind: 'mine', authorId: 'me' })
+  reconcile(store, [feed(repo, prs)])
+  const { cli } = await startCli(context, service)
+  const { targets } = await cli('rules', 'targets')
+  assert.deepEqual(targets.map((target: { author: string }) => target.author), ['github:account-one', 'github:account-two'])
+  assert.equal((await cli('show', pr.id)).rule.version, targets[0].version)
+  const key = [repo.id, reviewAuthorKey(pr)]
+  await assert.rejects(cli('rules', 'enable', ...key, targets[0].version), /--confirm/)
+  assert.throws(() => prCommand(service, { action: 'rule', operation: 'enable', project: repo.id, author: key[1], version: targets[0].version }))
+  store.put('project', { ...repo, mode: 'comment' })
+  await assert.rejects(cli('rules', 'enable', ...key, targets[0].version, '--confirm'), /已变化/)
+  assert.deepEqual(store.settings.reviewRules, [])
+  const preview = (await cli('show', pr.id)).rule
+  assert.equal(preview.canComment, true)
+  const enabled = (await cli('rules', 'enable', ...key, preview.version, '--confirm')).rule
+  await settle(service)
+  assert.deepEqual(calls, [pr.id])
+  assert.equal(store.rows('run')[0].automatic, true)
+  const disabled = (await cli('rules', 'disable', ...key, enabled.version, '--confirm')).rule
+  await assert.rejects(cli('rules', 'delete', ...key, enabled.version, '--confirm'), /已变化/)
+  await assert.rejects(cli('rules', 'configure', ...key, disabled.version, '[]', '--confirm'), /至少选择/)
+  const plan = JSON.stringify(defaultPasses)
+  const configured = (await cli('rules', 'configure', ...key, disabled.version, plan, '--confirm')).rule
+  assert.equal(configured.enabled, false)
+  assert.deepEqual((await cli('rules', 'list')).rules[0].passes, defaultPasses)
+  const reset = (await cli('rules', 'configure', ...key, configured.version, 'default', '--confirm')).rule
+  assert.equal(reset.passes, undefined)
+  const deleted = (await cli('rules', 'delete', ...key, reset.version, '--confirm')).rule
+  assert.equal(deleted.exists, false)
+  assert.deepEqual(store.settings.reviewRules, [])
+  assert.equal(store.get('item', pr.id)?.state, 'done')
+})
+
+test('CLI local review is a separate, versioned switch and never rewrites PR maintenance settings', async context => {
+  const { service, store } = setup(context, async () => answer())
+  const { cli } = await startCli(context, service)
+  const before = store.settings
+  const { local } = await cli('rules', 'list')
+  const on = await cli('rules', 'local', 'on', local.version, '--confirm')
+  assert.deepEqual(store.settings, { ...before, autoReviewLocal: true })
+  await assert.rejects(cli('rules', 'local', 'off', local.version, '--confirm'), /已变化/)
+  await cli('rules', 'local', 'off', on.local.version, '--confirm')
+  assert.deepEqual(store.settings, before)
+})
+
+test('headless CLI scopes PRs, checks versions and returns only the requested read-only result', async context => {
+  const calls: string[] = []
+  const { service, store } = setup(context, async request => {
+    assert.equal(request.writable, false)
+    calls.push(request.kind)
+    if (request.kind === 'review') {
+      store.put('config', { ...store.settings, autoFix: false, autoReply: false })
+      return answer({ findings: [{ file: 'invite.mjs', line: 2, priority: 'P1', text: 'Missing dedupe' }] })
+    }
+    assert.equal(request.comments[0].id, '42')
+    return answer({ summary: 'Comment checked' })
+  })
+  const path = await sampleSource(store.home)
+  const repo = project({ path, mode: 'publish', test: 'node' })
+  const { head, base } = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  const other = review(repo, { head, base })
+  const comment = { id: '42', thread: 't', updated: 1, author: 'Jo', location: 'invite.mjs:2', body: 'Why?', incoming: true, resolved: false }
+  const mine = review(repo, { id: 'own', session: 'own', number: 20, kind: 'mine', head, base, comments: [comment] })
+  store.put('config', { ...store.settings, autoValidate: false })
+  reconcile(store, [feed(repo, [other, mine])])
+  const { port, cli } = await startCli(context, service)
+  assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 404)
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/pr-command`, { method: 'POST' })).status, 403)
+  assert.deepEqual((await cli('list', 'mine')).items.map((item: WorkItem) => item.id), [mine.id])
+  const snapshot = await cli('show', other.id)
+  assert.equal('session' in snapshot, false)
+  assert.equal('settings' in snapshot, false)
+  const run = await cli('review', other.id, snapshot.version)
+  await service.worker.idle()
+  const done = await cli('job', run.job)
+  assert.equal(done.state, 'done', done.stage)
+  assert.equal(done.result.findings[0].text, 'Missing dedupe')
+  await assert.rejects(cli('review', other.id, snapshot.version), /已变化/)
+  const own = await cli('show', mine.id)
+  await assert.rejects(cli('review', mine.id, own.version), /他人 PR/)
+  store.put('item', { ...mine, comments: [{ ...comment, body: 'Updated question' }] })
+  await assert.rejects(cli('recheck', mine.id, own.version, comment.id), /已变化/)
+  const latest = await cli('show', mine.id)
+  const check = await cli('recheck', mine.id, latest.version, comment.id)
+  await service.worker.idle()
+  store.message(mine.session, 'codex', 'Unrelated answer')
+  const checked = await cli('job', check.job)
+  assert.equal(checked.state, 'done', checked.stage)
+  assert.equal(checked.result, 'Comment checked')
+  assert.deepEqual(calls, ['review', 'chat'])
+  assert.deepEqual(store.rows('publication'), [])
+  assert.equal(store.get('item', mine.id)?.comments[0].decision, undefined)
+})
+
+test('an answer queued for review cannot become an edit after the PR changes ownership', async context => {
+  const { service, store } = setup(context, async () => { throw Error('Unexpected assistant call') })
+  const repo = project({ mode: 'edit' })
+  const item = review(repo)
+  store.put('project', repo)
+  store.enqueue(item, 'answer', 'decision', 'Continue', false)
+  store.put('item', { ...store.get('item', item.id)!, kind: 'mine' })
+  service.worker.pump()
+  await service.worker.idle()
+  assert.equal(store.rows('run')[0].state, 'superseded')
+  assert.equal(store.rows('tree').length, 0)
 })
 
 test('one-time review checks the revision, runs only once, and never subscribes to future updates', async context => {

@@ -12,7 +12,8 @@ import { ManualApprovals } from './approvals'
 import { cleanupReason, compare, localReview, previewChanges, release, validateRoot, verifyProject } from './git'
 import { clientFor, type ClientFactory } from './providers'
 import type { Feed } from './providers/api'
-import { assign, discussionToken, ingestTask, reconcile } from './reconcile'
+import { assign, ingestTask, reconcile } from './reconcile'
+import { discussionToken } from './ownPr'
 import { sampleSource } from './sample'
 import { Store } from './store'
 import { clean, credentialPattern, hash, InputError, localPath, messageOf, randomId, run } from './system'
@@ -116,6 +117,7 @@ export class Service {
   private async pull() {
     const projects = this.store.rows('project').filter(project => project.enabled)
     const settings = this.store.settings
+    const tracked = new Set(this.store.rows('item').filter(item => item.kind === 'review' && item.lastJob && !item.closed).map(item => item.id))
     this.diagnostics.syncing = projects.map(project => project.id)
     this.store.version++
     const feeds: Feed[] = []
@@ -124,7 +126,7 @@ export class Service {
       try {
         const feed = project.platform === 'local'
           ? { project, prs: [await localReview(project)], tasks: [], tasksRead: false }
-          : await this.factory(project, settings).sync(project, settings)
+          : await this.factory(project, settings).sync(project, settings, tracked)
         feeds.push(feed)
       } catch (error) {
         const latest = this.store.get('project', project.id)
@@ -188,12 +190,12 @@ export class Service {
     this.sync()
   }
 
-  reviewOnce(value: unknown) {
-    const result = this.reviewBatch([value])
+  reviewOnce(value: unknown, options: { localOnly?: boolean } = {}) {
+    const result = this.reviewBatch([value], options)
     if (!result.queued) throw new InputError(result.skipped[0].reason)
   }
 
-  reviewBatch(value: unknown) {
+  reviewBatch(value: unknown, { localOnly }: { localOnly?: boolean } = {}) {
     const requests = z.array(reviewSchema).min(1).max(reviewBatchLimit).parse(value)
     const result: ReviewBatchResult = { queued: 0, skipped: [] }
     this.store.transaction(() => {
@@ -205,7 +207,7 @@ export class Service {
           result.skipped.push({ item: request.item, reason })
           continue
         }
-        this.store.enqueue(item, 'review', randomId(), '', false)
+        this.store.enqueue(item, 'review', randomId(), '', false, { localOnly })
         this.store.message(item.session, 'event', '手动评审当前版本', item.head)
         result.queued++
       }
@@ -294,8 +296,9 @@ export class Service {
     const kind = data.intent === 'ask' ? 'chat' : data.intent === 'answer' ? 'answer' : item.kind === 'review' ? 'review' : 'edit'
     if (kind === 'edit' && (!canEdit(project.mode) || item.fork)) throw new InputError('当前身份只允许询问与评审，不能修改代码。')
     const input = data.intent === 'answer' ? `问题：${item.question}\n答复：${data.text}` : data.text
+    const localOnly = kind === 'answer' && item.kind === 'review' && item.lastJob ? this.store.get('run', item.lastJob)?.localOnly : undefined
     this.store.transaction(() => {
-      if (this.store.enqueue(item, kind, data.nonce, clean(input), false)) this.store.message(item.session, 'user', data.text, item.head)
+      if (this.store.enqueue(item, kind, data.nonce, clean(input), false, { localOnly })) this.store.message(item.session, 'user', data.text, item.head)
     })
     if (!this.cleaning) this.worker.pump()
   }
@@ -310,7 +313,7 @@ export class Service {
     if (!version || item.head !== data.head || comment?.updated !== data.updated) throw new InputError('提交或评论已更新，请查看最新版本。', 409)
     const input = '请结合当前代码、原始设计意图和评论串，只读复核选中评论是否合理。给出证据和建议，不修改代码，不向平台回复。'
     this.store.transaction(() => {
-      if (this.store.enqueue(item, 'chat', data.nonce, input, false, { id: data.comment, version })) {
+      if (this.store.enqueue(item, 'chat', data.nonce, input, false, { focusComment: { id: data.comment, version } })) {
         this.store.message(item.session, 'user', `只读复核 ${comment.author} 的评论 · ${comment.location}`, item.head)
       }
     })

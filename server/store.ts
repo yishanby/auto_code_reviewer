@@ -80,8 +80,15 @@ export class Store {
 
   message(session: string, role: Message['role'], text: string, ref?: string) {
     if (!text.trim()) return
-    this.db.prepare('INSERT INTO messages(session,role,text,time,ref) VALUES(?,?,?,?,?)').run(session, role, clean(text).slice(0, 32000), Date.now(), ref?.slice(0, 12) ?? null)
+    const result = this.db.prepare('INSERT INTO messages(session,role,text,time,ref) VALUES(?,?,?,?,?)').run(session, role, clean(text).slice(0, 32000), Date.now(), ref?.slice(0, 12) ?? null)
     this.version++
+    return Number(result.lastInsertRowid)
+  }
+
+  resultMessage(job: TaskRun) {
+    if (job.resultMessageId === undefined) return
+    const row = this.db.prepare("SELECT text FROM messages WHERE id=? AND session=? AND role='codex'").get(job.resultMessageId, job.session)
+    if (row) return String(row.text)
   }
 
   messages(session?: string, limit = 500): Message[] {
@@ -100,11 +107,11 @@ export class Store {
     return row ? JSON.parse(String(row.data)) : undefined
   }
 
-  enqueue(item: WorkItem, kind: JobKind, key: string, input = '', automatic = true, focusComment?: TaskRun['focusComment']) {
+  enqueue(item: WorkItem, kind: JobKind, key: string, input = '', automatic = true, options: Pick<TaskRun, 'focusComment' | 'localOnly'> = {}) {
     const id = hash([item.id, kind, key].join('\0')).slice(0, 32)
     const previous = this.get('run', id)
     if (previous && previous.state !== 'superseded') return false
-    const run: TaskRun = { id, kind, item: item.id, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic, focusComment }
+    const run: TaskRun = { id, kind, item: item.id, itemKind: item.kind, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic, ...options }
     this.put('run', run)
     const current = this.get('item', item.id) ?? item
     if (current.state !== 'running') this.put('item', { ...current, lastJob: id, state: 'queued', note: run.stage, question: undefined, choices: undefined })

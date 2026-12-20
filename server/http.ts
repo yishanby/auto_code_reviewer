@@ -3,6 +3,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { extname, resolve } from 'node:path'
 import { z } from 'zod'
+import { prCommand } from './prCommands'
 import { Service } from './service'
 import { InputError, messageOf, within } from './system'
 
@@ -60,12 +61,14 @@ async function api(req: IncomingMessage, url: URL, service: Service) {
   } else if (req.method === 'POST') {
     if (!req.headers['content-type']?.toLowerCase().startsWith('application/json')) throw new InputError('请提交 JSON 数据。', 415)
     const value = JSON.parse((await read(req, 100000)).toString('utf8'))
+    if (path === '/api/pr-command') return prCommand(service, value)
     if (path === '/api/projects') return service.project(value)
     if (path === '/api/sample') return service.sample()
     if (path === '/api/settings') service.settings(value)
     else if (path === '/api/review-rules') service.reviewRule(value)
     else if (path === '/api/review-models/test') return service.testModels(value)
     else if (path === '/api/review-once') service.reviewOnce(value)
+    else if (path === '/api/review-details') await service.worker.loadReviewDetails(z.object({ item: z.string().min(1) }).parse(value).item)
     else if (path === '/api/review-batch') return service.reviewBatch(value)
     else if (path === '/api/conversations/link') await service.conversations.bind(value)
     else if (path === '/api/projects/enable') service.enable(value)
@@ -92,7 +95,7 @@ function json(response: ServerResponse, status: number, data: unknown) {
 
 type WebMiddleware = (request: IncomingMessage, response: ServerResponse) => void
 
-export function httpServer(service: Service, development?: () => WebMiddleware) {
+export function httpServer(service: Service, development?: () => WebMiddleware, apiOnly = false) {
   const dist = resolve('dist')
   return createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff')
@@ -105,6 +108,7 @@ export function httpServer(service: Service, development?: () => WebMiddleware) 
       if (url.pathname.startsWith('/hooks/')) return json(response, 202, await webhook(request, url.pathname, service))
       if (request.headers.origin && request.headers.origin !== `http://${host}`) throw new InputError('无效的请求来源。', 403)
       if (url.pathname.startsWith('/api/')) return json(response, 200, await api(request, url, service))
+      if (apiOnly) throw new InputError('仅启用了 API 服务。', 404)
       if (development) return development()(request, response)
       const file = resolve(dist, url.pathname === '/' ? 'index.html' : `.${decodeURIComponent(url.pathname)}`)
       const type = mime[extname(file)]

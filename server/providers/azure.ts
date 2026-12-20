@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { Build, Check, Comment, Project, Settings, WorkItem } from '../../shared/model'
+import { autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { hash, messageOf } from '../system'
 
@@ -19,7 +19,7 @@ const thread = z.object({
     isDeleted: z.boolean().optional(), lastUpdatedDate: z.string().optional(), publishedDate: z.string().optional(),
   })).default([]),
 })
-const statusSchema = z.object({ state: z.string(), description: z.string().nullish(), targetUrl: z.string().nullish(), context: z.object({ name: z.string(), genre: z.string().optional() }), updatedDate: z.string().optional() })
+const statusSchema = z.object({ state: z.string().nullish(), description: z.string().nullish(), targetUrl: z.string().nullish(), context: z.object({ name: z.string(), genre: z.string().optional() }), updatedDate: z.string().optional() })
 const buildSchema = z.object({ id: z.number(), status: z.string(), result: z.string().nullish(), definition: z.object({ id: z.number(), name: z.string() }), _links: z.object({ web: z.object({ href: z.string() }).optional() }).optional() })
 const ticketSchema = z.object({ id: z.number().int().positive(), fields: z.record(z.string(), z.unknown()), relations: z.array(z.object({ rel: z.string(), url: z.string() })).optional() })
 
@@ -92,69 +92,106 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     return tasks
   }
 
+  function isMine(person: z.infer<typeof user>, repo: Project) {
+    return !!repo.account && [person.id, person.uniqueName].some(name => name?.toLowerCase() === repo.account?.toLowerCase())
+  }
+
+  function summary(detail: z.infer<typeof pull>, repo: Project): WorkItem {
+    const number = detail.pullRequestId
+    const mine = isMine(detail.createdBy, repo)
+    const vote = detail.reviewers.find(person => person.id.toLowerCase() === repo.viewer?.toLowerCase())?.vote || 0
+    return { ...initialize(prId(project, number), repo, mine ? 'mine' : 'review', number),
+      myApproval: vote >= 5 ? 'approved' : vote < 0 ? 'changes' : 'pending',
+      title: detail.title, description: description(detail.description), updated: date(detail.creationDate), url: prLink(number), author: display(detail.createdBy),
+      authorId: detail.createdBy.id, authorAccount: detail.createdBy.uniqueName, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
+      head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
+      draft: detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
+      approvals: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) >= 5).map(display),
+      requested: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) < 5).map(display),
+    }
+  }
+
+  async function readPull(number: number, repo: Project, warn?: (message: string) => void) {
+    if (!repo.remoteId || !repo.viewer || !repo.account) throw new Error('请先同步仓库身份。')
+    const optional = async (endpoint: string, message: string) => {
+      try { return await request(endpoint) } catch (error) {
+        if (!warn) throw error
+        warn(message)
+        return { value: [] }
+      }
+    }
+    const [detailRaw, notes, statuses, builds] = await Promise.all([
+      request(path(number)), request(`${path(number)}/threads`),
+      optional(`${path(number)}/statuses?latestOnly=true`, '缺少 PR 状态读取权限或状态服务暂不可用。'),
+      optional(`${projectPath}/_apis/build/builds?branchName=${encodeURIComponent(`refs/pull/${number}/merge`)}&repositoryId=${encodeURIComponent(repo.remoteId)}&repositoryType=TfsGit&$top=20`, '无法读取流水线，请检查 Build 读取权限。'),
+    ])
+    const detail = pull.parse(detailRaw)
+    if (detail.pullRequestId !== number) throw new Error('Azure DevOps 返回的 PR 编号不匹配。')
+    if (detail.status && detail.status !== 'active') return
+    const item = summary(detail, repo)
+    for (const group of unwrap(thread, notes)) {
+      if (group.isDeleted) continue
+      const resolved = !!group.status && !['active', 'pending', 'unknown', 1, 6].includes(group.status)
+      const location = group.threadContext?.filePath || 'PR 评论'
+      const line = group.threadContext?.rightFileStart?.line
+      for (const note of group.comments) {
+        const time = date(note.lastUpdatedDate ?? note.publishedDate)
+        item.updated = Math.max(item.updated, time)
+        if (note.isDeleted || !note.content || !note.author || !['text', 1, undefined].includes(note.commentType)) continue
+        item.comments.push({ id: `${group.id}:${note.id}`, thread: String(group.id), author: display(note.author), body: description(note.content),
+          updated: time, resolved, incoming: !resolved && !isMine(note.author, repo) && !marker(note.content),
+          location: line ? `${location}:${line}` : location, link: `${prLink(number)}?discussionId=${group.id}` })
+      }
+    }
+    const definitions = new Set<number>()
+    for (const build of unwrap(buildSchema, builds)) {
+      if (definitions.has(build.definition.id)) continue
+      definitions.add(build.definition.id)
+      item.checks.push({ name: build.definition.name, status: buildStatus(build.result || build.status), url: webLink(build._links?.web?.href) })
+    }
+    for (const status of unwrap(statusSchema, statuses)) {
+      item.checks.push({ name: status.context.name, status: buildStatus(status.state ?? 'notSet'), detail: description(status.description), url: webLink(status.targetUrl) })
+    }
+    return item
+  }
+
   return {
-    async sync() {
+    async reviewDetails(item) {
+      const fresh = await readPull(item.number, project)
+      if (!fresh || fresh.kind !== 'review' || fresh.head !== item.head || fresh.base !== item.base ||
+          fresh.source !== item.source || fresh.target !== item.target || fresh.draft !== item.draft || fresh.authorId !== item.authorId) {
+        throw new Error('PR 状态或版本已变化，请先重新同步。')
+      }
+      return { description: fresh.description, comments: fresh.comments, checks: fresh.checks, updated: fresh.updated }
+    },
+    async sync(_project, _settings, tracked) {
       const [metadata, connection] = await Promise.all([
         request(root), api(`/${organization}/_apis/connectionData?connectOptions=1&api-version=7.1-preview.1`),
       ])
       const repository = z.object({ id: z.string(), defaultBranch: z.string().optional(), project: z.object({ id: z.string() }) }).parse(metadata)
       const account = z.object({ authenticatedUser: user, authorizedUser: user.optional() }).parse(connection)
       const current = project.user || account.authorizedUser?.id || account.authenticatedUser.id
-      const me = (person: z.infer<typeof user>) => [person.id, person.uniqueName].some(name => name?.toLowerCase() === current.toLowerCase())
       const viewer = account.authorizedUser?.id || account.authenticatedUser.id
       const result = { ...project, remoteId: repository.id, projectGuid: repository.project.id, account: current, viewer, branch: branch(repository.defaultBranch || 'refs/heads/main') }
       const prs: WorkItem[] = []
       let warning = ''
-      for (let offset = 0; ; offset += 50) {
-        if (offset >= 600) throw new Error('单次同步超过 600 个 PR。')
-        const page = unwrap(pull, await request(`${prRoot}?searchCriteria.status=active&$top=50&$skip=${offset}`))
-        for (const entry of page) {
-          const number = entry.pullRequestId
-          const [detailRaw, notes, statuses, builds] = await Promise.all([
-            request(path(number)), request(`${path(number)}/threads`),
-            request(`${path(number)}/statuses?latestOnly=true`).catch(() => { warning = '缺少 PR 状态读取权限或状态服务暂不可用。'; return { value: [] } }),
-            request(`${projectPath}/_apis/build/builds?branchName=${encodeURIComponent(`refs/pull/${number}/merge`)}&repositoryId=${encodeURIComponent(repository.id)}&repositoryType=TfsGit&$top=20`).catch(() => { warning = '无法读取流水线，请检查 Build 读取权限。'; return { value: [] } }),
-          ])
-          const detail = pull.parse(detailRaw)
-          if (detail.status && detail.status !== 'active') continue
-          const comments: Comment[] = []
-          let updated = date(detail.creationDate)
-          for (const group of unwrap(thread, notes)) {
-            if (group.isDeleted) continue
-            const resolved = !!group.status && !['active', 'pending', 'unknown', 1, 6].includes(group.status)
-            const location = group.threadContext?.filePath || 'PR 评论'
-            const line = group.threadContext?.rightFileStart?.line
-            for (const note of group.comments) {
-              const time = date(note.lastUpdatedDate ?? note.publishedDate)
-              updated = Math.max(updated, time)
-              if (note.isDeleted || !note.content || !note.author || !['text', 1, undefined].includes(note.commentType)) continue
-              comments.push({ id: `${group.id}:${note.id}`, thread: String(group.id), author: display(note.author), body: description(note.content),
-                updated: time, resolved, incoming: !resolved && !me(note.author) && !marker(note.content),
-                location: line ? `${location}:${line}` : location, link: `${prLink(number)}?discussionId=${group.id}` })
-            }
-          }
-          const checks: Check[] = []
-          const definitions = new Set<number>()
-          for (const build of unwrap(buildSchema, builds)) {
-            if (definitions.has(build.definition.id)) continue
-            definitions.add(build.definition.id)
-            checks.push({ name: build.definition.name, status: buildStatus(build.result || build.status), url: webLink(build._links?.web?.href) })
-          }
-          for (const status of unwrap(statusSchema, statuses)) {
-            checks.push({ name: status.context.name, status: buildStatus(status.state), detail: description(status.description), url: webLink(status.targetUrl) })
-          }
-          const vote = detail.reviewers.find(person => person.id.toLowerCase() === viewer.toLowerCase())?.vote || 0
-          prs.push({ ...initialize(prId(project, number), result, me(detail.createdBy) ? 'mine' : 'review', number),
-            myApproval: vote >= 5 ? 'approved' : vote < 0 ? 'changes' : 'pending',
-            title: detail.title, description: description(detail.description), updated, url: prLink(number), author: display(detail.createdBy),
-            authorId: detail.createdBy.id, authorAccount: detail.createdBy.uniqueName, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
-            head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
-            draft: detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
-            approvals: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) >= 5).map(display),
-            requested: detail.reviewers.filter(reviewer => (reviewer.vote ?? 0) < 5).map(display), comments, checks,
-          })
+      const active = new Map<number, WorkItem>()
+      const pageSize = 500
+      for (let offset = 0; ; offset += pageSize) {
+        const page = unwrap(pull, await request(`${prRoot}?searchCriteria.status=active&$top=${pageSize}&$skip=${offset}`))
+        const previous = active.size
+        for (const entry of page) active.set(entry.pullRequestId, summary(entry, result))
+        if (page.length < pageSize) break
+        if (active.size === previous) throw new Error('Azure DevOps 重复返回同一页 PR，未替换原有数据。')
+      }
+
+      for (const item of active.values()) {
+        if (active.size > 600 && item.kind === 'review' && !autoReviews(item, settings) && !tracked?.has(item.id)) {
+          prs.push({ ...item, detailsDeferred: true })
+          continue
         }
-        if (page.length < 50) break
+        const full = await readPull(item.number, result, message => { warning = message })
+        if (full) prs.push(full)
       }
       let tasks: WorkItem[] = []
       let tasksRead = false

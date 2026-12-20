@@ -1,21 +1,9 @@
 import { CodeXml, Workflow } from 'lucide-react'
-import { autoReviews, canComment, currentReview, manualReviewReason, reviewAuthorKey, reviewRequest, type ReviewRuleAction, type WorkItem } from '../../shared/model'
+import { autoReviews, canComment, currentReview, manualReviewReason, reviewAuthorKey, reviewAuthors, reviewRequest, type ReviewRuleAction, type WorkItem } from '../../shared/model'
 import type { ModelCheck, ReviewPass } from '../../shared/review'
 import { AddReviewRule, ReviewRules, type RuleSource } from '../ReviewRules'
 import { findProject, jobFor, useLive } from './client'
 import { Initials } from './Common'
-
-export function reviewAuthors(items: WorkItem[], byProject = false) {
-  const authors = new Map<string, WorkItem>()
-  for (const item of items) {
-    const author = reviewAuthorKey(item)
-    if (!author) continue
-    const key = byProject ? `${item.project}:${author}` : author
-    const current = authors.get(key)
-    if (!current || current.closed && !item.closed || !!current.closed === !!item.closed && current.updated < item.updated) authors.set(key, item)
-  }
-  return authors
-}
 
 export function authorLabel(item: WorkItem) {
   const account = item.authorAccount || item.authorId

@@ -16,7 +16,7 @@ export async function once(store: Store, key: string, send: (marker: string) => 
   return result
 }
 
-export async function assertHead(client: PlatformClient, item: WorkItem) {
+export async function assertHead(client: Pick<PlatformClient, 'checkHead'>, item: WorkItem) {
   if (await client.checkHead(item) !== item.head) throw new Error('PR 提交已变化，未对旧版本执行操作，等待重新同步。')
 }
 
