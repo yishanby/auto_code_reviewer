@@ -1,7 +1,9 @@
 import { DatabaseSync } from 'node:sqlite'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { z } from 'zod'
 import type { Checkout, ConversationLink, Diagnostics, JobKind, Message, Project, Settings, Snapshot, TaskRun, WorkItem } from '../shared/model'
-import { clean, defaultRoot, hash, privateDirectory } from './system'
+import { clean, defaultRoot, hash, privateDirectory, randomId } from './system'
 
 interface Tables {
   project: Project
@@ -10,6 +12,7 @@ interface Tables {
   tree: Checkout
   session: { id: string; thread: string; project: string; writable: boolean; alternate?: string }
   conversation: ConversationLink
+  claim: { id: string; machine: string; revision: string; thread: string }
   publication: { id: string; state: 'sending' | 'sent'; result?: string }
   config: Settings & { autoReview?: boolean; authors?: string[] }
 }
@@ -27,7 +30,26 @@ export class Store {
   db: DatabaseSync
   version = Date.now()
   readonly location: string
-  constructor(readonly home: string) {
+  private machine?: string
+
+  get machineId() {
+    if (this.machine) return this.machine
+    if (this.home === ':memory:') this.machine = randomId()
+    else {
+      const path = join(privateDirectory(this.machineHome), 'machine-id')
+      if (!existsSync(path)) writeFileSync(path, randomId(), { flag: 'wx', mode: 0o600 })
+      this.machine = z.uuid().parse(readFileSync(path, 'utf8').trim())
+    }
+    return this.machine
+  }
+
+  localClaim(item: WorkItem) {
+    const claim = this.get('claim', item.id)
+    const link = this.get('conversation', item.session)
+    if (claim && link && claim.machine === this.machineId && link.machine === this.machineId &&
+      link.item === item.id && link.project === item.project && link.thread === claim.thread && link.branch === item.source) return claim
+  }
+  constructor(readonly home: string, private readonly machineHome = home) {
     this.location = home === ':memory:' ? home : join(privateDirectory(home), 'reviewflow.sqlite')
     this.db = new DatabaseSync(this.location)
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
@@ -111,7 +133,8 @@ export class Store {
     const id = hash([item.id, kind, key].join('\0')).slice(0, 32)
     const previous = this.get('run', id)
     if (previous && previous.state !== 'superseded') return false
-    const run: TaskRun = { id, kind, item: item.id, itemKind: item.kind, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic, ...options }
+    const ownershipRevision = item.kind === 'mine' ? this.localClaim(item)?.revision : undefined
+    const run: TaskRun = { id, kind, item: item.id, itemKind: item.kind, ownershipRevision, session: item.session, head: item.head, input, state: 'queued', stage: '排队中', created: Date.now(), automatic, ...options }
     this.put('run', run)
     const current = this.get('item', item.id) ?? item
     if (current.state !== 'running') this.put('item', { ...current, lastJob: id, state: 'queued', note: run.stage, question: undefined, choices: undefined })

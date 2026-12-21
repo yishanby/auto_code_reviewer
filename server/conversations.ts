@@ -122,7 +122,7 @@ export class Conversations {
       if (!candidate) throw new InputError('找不到匹配此仓库的独立本机会话。')
       if (candidate.busy) throw new InputError('这个会话正在使用，请稍后再试。')
       const cwd = await verifyLinkedTree(project, item, candidate.cwd)
-      next = { id: item.session, item: item.id, project: project.id, thread: candidate.thread, cwd, name: candidate.name, branch: item.source }
+      next = { id: item.session, machine: this.store.machineId, item: item.id, project: project.id, thread: candidate.thread, cwd, name: candidate.name, branch: item.source }
     }
     const current = this.target(item.id).item
     if (current.head !== input.head || current.head !== item.head || current.source !== item.source || current.session !== item.session ||
@@ -130,6 +130,7 @@ export class Conversations {
     if (this.store.rows('run').some(job => job.session === item.session && ['queued', 'running'].includes(job.state))) throw new InputError('请等待当前作业结束再更换会话。', 409)
     if (next && this.store.rows('conversation').some(link => link.id !== item.session && link.thread === next.thread)) throw new InputError('此会话已关联其他 PR。', 409)
     this.store.transaction(() => {
+      if (previous?.thread !== next?.thread) this.store.remove('claim', item.id)
       if (next) this.store.put('conversation', next)
       else this.store.remove('conversation', item.session)
       this.store.message(item.session, 'event', next ? '已关联原开发会话，验证时优先复用其工作树。' : '已解除原开发会话关联，保留原会话和工作树。', item.head)
@@ -138,7 +139,12 @@ export class Conversations {
 
   async resolve(item: WorkItem, project: Project) {
     const link = this.store.get('conversation', item.session)
-    if (!link || item.kind !== 'mine' || link.item !== item.id || link.project !== project.id) return
+    if (item.kind !== 'mine') return
+    if (!link || link.item !== item.id || link.project !== project.id || link.machine && link.machine !== this.store.machineId ||
+      project.ownership && !link.machine) {
+      if (project.ownership) throw new InputError('请先关联本机 Codex 开发会话。', 409)
+      return
+    }
     try {
       const [candidate] = await this.candidates(item.id, link.thread)
       if (!candidate || candidate.busy || link.branch !== item.source || !contains(link.cwd, candidate.cwd)) throw new InputError('原会话不可用或正在使用。')
@@ -146,6 +152,7 @@ export class Conversations {
       if (relative(root, link.cwd)) throw new InputError('原会话的仓库根目录已变化。')
       return link
     } catch (error) {
+      if (project.ownership) throw error
       this.store.message(item.session, 'event', `${messageOf(error)} 改用隔离的工作树和会话，未更改原目录。`, item.head)
     }
   }

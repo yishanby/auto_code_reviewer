@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { canComment, currentReview, needsApproval, reviewAuthorKey, reviewAuthors, reviewRequest, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
+import { localEditBlocker } from './ownPr'
+import { ownershipCommand } from './ownership'
 import type { Service } from './service'
 import { hash, InputError, randomId } from './system'
 
@@ -17,12 +19,14 @@ const ruleCommand = z.discriminatedUnion('action', [
     project: id, author: id, plan: z.string().min(1).max(4096).optional(), ...confirmation }),
 ])
 const command = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('ownership'), request: ownershipCommand }),
   z.strictObject({ action: z.literal('azure-add'), project: id, repository: id, mode: id, emails: z.array(id).min(1).max(50),
     plan: z.string().min(1).max(4096), confirm: z.literal(true) }),
   z.strictObject({ action: z.literal('list'), kind: z.enum(['review', 'mine']), offset }),
   z.strictObject({ action: z.literal('show'), item: id }),
   z.strictObject({ action: z.literal('review'), ...target }),
   z.strictObject({ action: z.literal('recheck'), ...target, comment: id }),
+  z.strictObject({ action: z.literal('edit-mine'), item: id, instruction: z.string().trim().min(1).max(12000), ...confirmation }),
   z.strictObject({ action: z.literal('job'), job: id }),
   ...ruleCommand.options,
 ])
@@ -33,9 +37,11 @@ function overview(item: WorkItem, repository: string) {
   return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, readyToSignOff: needsApproval(item) }
 }
 
-function versionOf(item: WorkItem) {
-  const comments = item.kind === 'mine' ? item.comments.map(c => [c.id, c.thread, c.updated, c.body, c.resolved, c.incoming]) : undefined
-  return hash(JSON.stringify([reviewRequest(item), item.kind, item.reviewRound, item.base, comments]))
+function versionOf(item: WorkItem, project: Project, ownershipRevision?: string) {
+  const own = item.kind === 'mine' ? [item.source, item.fork, item.draft, item.conflict, item.checks, item.authorId,
+    project.mode, project.test, project.viewer, project.user, project.identity, project.path, project.ownership, ownershipRevision,
+    item.comments.map(c => [c.id, c.thread, c.updated, c.body, c.resolved, c.incoming, c.decision])] : undefined
+  return hash(JSON.stringify([reviewRequest(item), item.kind, item.reviewRound, item.base, own]))
 }
 
 function remoteRule(settings: Settings, repo: Project | undefined, project: string, author: string) {
@@ -93,6 +99,7 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
 export function prCommand(service: Service, value: unknown) {
   const input = command.parse(value)
   const { store } = service
+  if (input.action === 'ownership') return service.ownership.command(input.request)
   if (input.action === 'azure-add') {
     const { project, repository, mode, emails, plan, confirm } = input
     return service.addAzureReviewers({ project, repository, mode, emails, passes: JSON.parse(plan), confirm })
@@ -109,13 +116,16 @@ export function prCommand(service: Service, value: unknown) {
   }
   if (input.action === 'job') {
     const job = store.get('run', input.job)
-    if (!job || job.kind !== 'review' && !job.focusComment) throw new InputError('未找到评审或复核作业。', 404)
+    const localEdit = job?.kind === 'edit' && job.itemKind === 'mine' && job.localOnly
+    if (!job || job.kind !== 'review' && !job.focusComment && !localEdit) throw new InputError('未找到评审、复核或本地修改作业。', 404)
     const item = store.get('item', job.item)
-    const current = item && item.lastJob === job.id && item.head === job.head && !item.closed && item.kind === (job.focusComment ? 'mine' : 'review') ? item : undefined
+    const current = item && item.lastJob === job.id && item.head === job.head && !item.closed && item.kind === (job.kind === 'review' ? 'review' : 'mine') ? item : undefined
+    const editResult = localEdit && current && job.state === 'done' && !current.question
+      ? { summary: current.summary, changed: current.state === 'local', checkResult: current.checkResult } : undefined
     return {
       job: job.id, item: job.item, head: job.head, state: job.state, stage: job.stage, error: job.error,
       current: !!current, question: current?.question,
-      result: job.focusComment ? store.resultMessage(job) : current && currentReview(current)
+      result: localEdit ? editResult : job.focusComment ? store.resultMessage(job) : current && currentReview(current)
         ? { summary: current.summary, findings: current.findings } : undefined,
     }
   }
@@ -124,21 +134,29 @@ export function prCommand(service: Service, value: unknown) {
   if (!item || item.closed || (item.kind !== 'review' && item.kind !== 'mine') || !project?.enabled) {
     throw new InputError('未找到已启用仓库中的开放 PR 或本地比较。', 404)
   }
-  const version = versionOf(item)
+  const coordinated = item.kind === 'mine' && !!project.ownership
+  const claim = coordinated ? store.localClaim(item) : undefined
+  const version = versionOf(item, project, claim?.revision)
   if (input.action === 'show') {
     const author = reviewAuthorKey(item)
+    const blocker = coordinated && !claim ? '请先关联本机开发会话并认领此 PR。' : localEditBlocker(item, project)
     return {
       ...overview(item, project.slug), version, note: item.note, question: item.question, detailsDeferred: !!item.detailsDeferred,
+      source: item.source, mode: project.mode,
+      maintenance: item.kind === 'mine' ? { coordinated, localClaim: !!claim, canEditLocally: !blocker, blocker: blocker || undefined, test: project.test } : undefined,
+      approvals: item.approvals, requested: item.requested,
       rule: author ? remoteRule(store.settings, project, item.project, author) : undefined,
       checks: item.detailsDeferred ? undefined : item.checks, conflict: item.conflict,
       comments: item.kind === 'mine' ? item.comments.filter(c => c.incoming && !c.resolved)
-        .map(({ id, author, body, location, decision }) => ({ id, author, body, location, decision })) : undefined,
+        .map(({ id, author, body, location, decision, applied, published }) => ({ id, author, body, location, decision, applied, published })) : undefined,
       review: currentReview(item) ? { summary: item.summary, findings: item.findings } : undefined,
     }
   }
-  if (input.version !== version) throw new InputError('PR、评论或作业已变化，请重新读取。', 409)
+  if (input.version !== version) throw new InputError('PR、评论、权限或作业已变化，请重新读取。', 409)
   if (input.action === 'review') {
     service.reviewOnce(reviewRequest(item), { localOnly: true })
+  } else if (input.action === 'edit-mine') {
+    service.submit({ item: item.id, text: input.instruction, intent: 'suggest', nonce: randomId() }, { localEdit: true })
   } else {
     const comment = item.comments.find(entry => entry.id === input.comment)
     if (!comment) throw new InputError('未找到指定评论。', 404)

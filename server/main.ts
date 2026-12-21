@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { httpServer } from './http'
 import { Service } from './service'
 import { Store } from './store'
@@ -28,7 +29,9 @@ process.once('exit', () => {
   if (existsSync(lockPath) && readFileSync(lockPath, 'utf8') === String(process.pid)) unlinkSync(lockPath)
 })
 
-const store = new Store(dataHome)
+// Restoring the workspace database on a different host must not restore its machine identity.
+const machineHome = join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'ReviewFlow')
+const store = new Store(dataHome, machineHome)
 const service = new Service(store)
 let vite: ViteDevServer | undefined
 const server = httpServer(service, dev ? () => vite!.middlewares : undefined, apiOnly)

@@ -17,6 +17,7 @@ function MessageTime({ message }: { message: Message }) {
 
 function LinkConversation({ item, link, close }: { item: WorkItem; link?: ConversationLink; close: () => void }) {
   const { data, busy, post, time } = useLive()
+  const coordinated = !!findProject(data, item)?.ownership
   const [manual, setManual] = useState('')
   const [lookup, setLookup] = useState('')
   const [matches, setMatches] = useState<LocalConversation[]>()
@@ -48,29 +49,37 @@ function LinkConversation({ item, link, close }: { item: WorkItem; link?: Conver
       {matches && (matches.length ? <label>匹配的会话<Select label="匹配的会话" value={choice} onChange={setChoice} options={[
         { value: '', label: '选择开发会话…' }, ...matches.map(entry => ({ value: entry.thread, disabled: entry.busy,
           label: `${entry.name} · ${timeAgo(entry.updated, time)}${entry.busy ? '（使用中）' : ''}` })),
-      ]} /></label> : <p>{lookup ? '未找到该仓库可关联的本机会话。' : '未找到同仓库、同分支的会话。可以按会话 ID 查找，或继续使用独立会话。'}</p>)}
+      ]} /></label> : <p>{lookup ? '未找到该仓库可关联的本机会话。' : '未找到同仓库、同分支的会话。可以按会话 ID 查找。'}</p>)}
       {selected && <div className="linked-context"><FilePath path={selected.cwd} /><small>{selected.branch && `${selected.branch} · `}{selected.thread}</small></div>}
       <form className="find-thread" onSubmit={event => { event.preventDefault(); setLookup(manual.trim()) }}>
         <input aria-label="Codex 会话 ID" placeholder="或输入本机 Codex 会话 ID" value={manual} onChange={event => setManual(event.target.value)} />
         <button className="btn small" type="submit">{manual.trim() ? '查找' : '按分支匹配'}</button>
       </form>
       <p className="form-note"><LockKeyhole size={15} />关联后，验证评论和只读问答会续接原会话，内容会追加到该会话。请勿同时使用。仅当工作树干净且分支、提交都匹配时才复用；修复仍在独立工作树进行。</p>
+      {coordinated && <p className="form-note">已开启跨机器协调。关联或更换会话后需用 CLI 认领；解除关联不会释放远端归属。原会话不可用时暂停处理。</p>}
       {active && <p role="status">此 PR 正在处理，结束后可更换关联。</p>}
     </div>
     <div className="form-actions">
       {link && <button className="quiet" disabled={busy || active} onClick={() => bind(null)}>解除关联</button>}
       <button className="btn" onClick={close}>取消</button>
-      <button className="btn primary" disabled={busy || active || !selected || choice === link?.thread} onClick={() => bind(choice)}>确认关联</button>
+      <button className="btn primary" disabled={busy || active || !selected || !coordinated && choice === link?.thread} onClick={() => bind(choice)}>确认关联</button>
     </div>
   </Dialog>
 }
 
 function ConversationButton({ item }: { item: WorkItem }) {
-  const { data } = useLive()
+  const { data, post, notify, busy } = useLive()
   const [show, setShow] = useState(false)
   const link = data.conversations?.find(entry => entry.item === item.id)
   if (item.kind !== 'mine' || item.platform === 'local' || item.closed || item.fork || !findProject(data, item)?.enabled) return null
+  async function checkOwner() {
+    const result = await post<{ state: 'local' | 'other' | 'unclaimed'; claimedHere: boolean }>('pr-command',
+      { action: 'ownership', request: { operation: 'status', item: item.id } })
+    if (result) notify(result.state === 'unclaimed' ? '此 PR 尚未认领' : result.state === 'other' ? '其他机器持有此 PR'
+      : result.claimedHere ? '本机已认领，作业执行前会复核会话' : '归属本机，仍需绑定并认领本机会话')
+  }
   return <>
+    {findProject(data, item)?.ownership && <button className="link" disabled={busy} onClick={checkOwner}>核对归属</button>}
     <button className="link conversation-link" title={link ? `${link.name} · ${link.cwd}` : '查找同仓库的原开发会话和工作树'} onClick={() => setShow(true)}><Link2 size={14} />{link ? '已关联开发会话' : '关联 Codex 会话'}</button>
     {show && createPortal(<LinkConversation item={item} link={link} close={() => setShow(false)} />, document.body)}
   </>

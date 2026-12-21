@@ -8,6 +8,14 @@ import { hash } from './system'
 const newComments = (item: WorkItem) => item.comments.filter(comment => comment.incoming && !comment.resolved && !comment.decision)
 const commentToken = (comments: Comment[]) => hash(JSON.stringify(comments.map(comment => [comment.id, comment.updated, comment.body]).sort()))
 
+export function localEditBlocker(item: WorkItem, project: Project) {
+  if (item.kind !== 'mine' || item.closed || !project.enabled || item.project !== project.id) return '只能修改已启用仓库中自己的开放 PR。'
+  if (!canEdit(project.mode) || item.fork || item.draft) return '仓库未授权本地修改，或 PR 属于 fork 或草稿。'
+  if (!item.head || !item.base || !item.source) return 'PR 缺少分支或提交信息，请等待同步。'
+  if (item.question || ['running', 'queued', 'waiting'].includes(item.state)) return '请先完成当前 PR 的处理。'
+  return ''
+}
+
 export function discussionToken(item: WorkItem, id: string) {
   const selected = item.comments.find(comment => comment.id === id && comment.incoming && !comment.resolved)
   if (!selected) return ''
@@ -24,6 +32,7 @@ export function queueValidation(store: Store, item: WorkItem) {
 
 export function queueMaintenance(store: Store, item: WorkItem, project: Project, settings: Settings) {
   if (item.kind !== 'mine') return
+  if (project.ownership && !store.localClaim(item)) return
   if (settings.autoValidate && queueValidation(store, item)) return
   if (!canEdit(project.mode) || item.fork || !settings.autoFix || !item.conflict && buildStatus(item.checks) !== 'failed') return
   if (item.fixToken === item.head) {
@@ -71,12 +80,13 @@ export function mergeDecisions(item: WorkItem, decisions: Comment[], deferred = 
 }
 
 export async function applyDecisions(store: Store, item: WorkItem, decisions: Comment[], changed: boolean,
-  client: Pick<PlatformClient, 'checkHead' | 'reply'> | undefined, assertCurrent: () => void) {
+  client: Pick<PlatformClient, 'checkHead' | 'reply'> | undefined, assertCurrent: () => void, verifyOwner?: () => Promise<void>) {
   if (item.kind !== 'mine') throw new Error('只能处理自己 PR 的评论。')
   for (const comment of decisions) {
     if (comment.decision === 'fix') comment.applied = changed
     if (client && comment.decision === 'reply' && comment.reply?.trim()) {
       await assertHead(client, item)
+      await verifyOwner?.()
       assertCurrent()
       await once(store, `reply:${item.id}:${comment.id}:${hash(comment.body)}`, marker => client.reply(item, comment, `[ReviewFlow] ${comment.reply}\n\n${marker}`))
       assertCurrent()

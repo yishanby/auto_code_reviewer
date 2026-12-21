@@ -65,6 +65,7 @@ export function transport(project: Project, settings: Settings, azureHost: 'dev'
     if (!github) observeRetryAfter(project, response)
     if (!response.ok) {
       if (!github && response.status === 429) throw new InputError(`ADO HTTP 429：暂停请求 ${Math.ceil(azureCooldown(project) / 1000)} 秒。`, 429)
+      if (!github && response.status === 409 && path.includes('/pushes?')) throw new InputError('归属分支更新冲突，请重新查询，未自动重试。', 409)
       const hint = response.status === 401 ? '身份未授权，请检查配置的环境变量' : response.status === 403 ? '权限不足或达到平台限制' : response.status === 404 ? '仓库或记录不存在，或无访问权限' : response.status === 429 ? '请求过于频繁，请调大同步间隔' : '请检查平台状态与权限'
       throw new Error(`${project.platform} HTTP ${response.status}：${hint}`)
     }

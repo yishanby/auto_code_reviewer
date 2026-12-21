@@ -467,8 +467,11 @@ test('model checks use a disposable example without PR data, history, credential
   assert.equal(store.messages().length, 1)
 })
 
-async function startCli(context: TestContext, service: Service) {
-  const server = httpServer(service, undefined, true)
+async function startCli(context: TestContext, service: Service, apiOnly = true) {
+  const server = httpServer(service, () => (_request, response) => {
+    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.end()
+  }, apiOnly)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   context.after(() => { server.close() })
@@ -597,6 +600,7 @@ test('headless CLI scopes PRs, checks versions and returns only the requested re
   reconcile(store, [feed(repo, [other, mine])])
   const { port, cli } = await startCli(context, service)
   assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 404)
+  await assert.rejects(cli('dashboard', '--review'), /Dashboard 不可用/)
   assert.equal((await fetch(`http://127.0.0.1:${port}/api/pr-command`, { method: 'POST' })).status, 403)
   assert.deepEqual((await cli('list', 'mine')).items.map((item: WorkItem) => item.id), [mine.id])
   const snapshot = await cli('show', other.id)
@@ -622,6 +626,70 @@ test('headless CLI scopes PRs, checks versions and returns only the requested re
   assert.deepEqual(calls, ['review', 'chat'])
   assert.deepEqual(store.rows('publication'), [])
   assert.equal(store.get('item', mine.id)?.comments[0].decision, undefined)
+})
+
+test('dashboard CLI links to the correct view or encoded PR without issuing jobs or opening a browser by default', async context => {
+  const { service, store } = setup(context, async () => answer())
+  const repo = project()
+  const mine = review(repo, { id: 'own:42&test=#', kind: 'mine' })
+  reconcile(store, [feed(repo, [mine])])
+  const { port, cli } = await startCli(context, service, false)
+  for (const scope of ['mine', 'review']) {
+    assert.deepEqual(await cli('dashboard', `--${scope}`), { url: `http://127.0.0.1:${port}/?view=${scope}#desk`, launchRequested: false })
+  }
+  const link = new URL((await cli('dashboard', mine.id)).url)
+  assert.equal(link.origin, `http://127.0.0.1:${port}`)
+  assert.deepEqual([...link.searchParams], [['item', mine.id]])
+  await assert.rejects(cli('dashboard', 'missing'), /未找到/)
+  assert.equal(store.rows('run').length, 0)
+})
+
+test('edit-mine requires confirmation, ownership and a current version; publish mode still leaves edits local', async context => {
+  const { service, store } = setup(context, async request => {
+    assert.equal(request.kind, 'edit')
+    assert.equal(request.writable, true)
+    assert.equal(request.instruction, 'Restore deduplication')
+    writeFileSync(join(request.cwd, 'invite.mjs'), await git(request.cwd, ['show', `${request.item.base}:invite.mjs`]))
+    return answer({ summary: 'Restored deduplication' })
+  })
+  const path = await sampleSource(store.home)
+  const repo = project({ path, mode: 'comment', test: 'none' })
+  const { head, base } = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  const other = review(repo, { head, base })
+  const mine = review(repo, { id: 'own', session: 'own', kind: 'mine', head, base })
+  reconcile(store, [feed(repo, [other, mine])])
+  const { cli } = await startCli(context, service)
+  const edit = (item: string, version: string) => cli('edit-mine', item, version, 'Restore deduplication', '--confirm')
+  const blocked = await cli('show', mine.id)
+  assert.equal(blocked.maintenance.canEditLocally, false)
+  await assert.rejects(edit(mine.id, blocked.version), /未授权/)
+  store.put('project', { ...repo, mode: 'publish', test: 'node' })
+  await assert.rejects(edit(mine.id, blocked.version), /已变化/)
+  await assert.rejects(edit(other.id, (await cli('show', other.id)).version), /自己的开放 PR/)
+  for (const patch of [{ draft: true }, { fork: true }, { state: 'waiting' as const, question: 'Continue?' }]) {
+    store.put('item', { ...mine, ...patch })
+    const snapshot = await cli('show', mine.id)
+    assert.equal(snapshot.maintenance.canEditLocally, false)
+    await assert.rejects(edit(mine.id, snapshot.version), /草稿|先完成/)
+  }
+  store.put('item', mine)
+  const ready = await cli('show', mine.id)
+  assert.equal(ready.maintenance.canEditLocally, true)
+  await assert.rejects(cli('edit-mine', mine.id, ready.version, 'Restore deduplication'), /--confirm/)
+  assert.throws(() => prCommand(service, { action: 'edit-mine', item: mine.id, version: ready.version, instruction: 'Restore deduplication' }))
+  assert.equal(store.rows('run').length, 0)
+  const run = await edit(mine.id, ready.version)
+  await service.worker.idle()
+  const completed = await cli('job', run.job)
+  assert.equal(completed.state, 'done', completed.stage)
+  assert.equal(completed.result.changed, true)
+  assert.match(completed.result.checkResult, /测试通过/)
+  assert.equal(store.get('item', mine.id)?.state, 'local')
+  assert.equal(store.rows('tree')[0].pushed, undefined)
+  assert.deepEqual(store.rows('publication'), [])
+  assert.equal(await git(path, ['status', '--porcelain']), '')
+  await assert.rejects(edit(mine.id, ready.version), /已变化/)
 })
 
 test('an answer queued for review cannot become an edit after the PR changes ownership', async context => {

@@ -7,6 +7,7 @@ import type { ClientFactory } from './providers'
 import { azureCooldown, initialize, prId } from './providers/api'
 import { assertHead, publishTree } from './publish'
 import { applyDecisions, discussionToken, mergeDecisions, planResponse, queueValidation, validationBatch } from './ownPr'
+import type { Ownership } from './ownership'
 import { completeReview, reviewSkipReason } from './reviewer'
 import { reviewPanel } from './review'
 import { identity } from './auth'
@@ -34,7 +35,8 @@ export class Worker {
   private readonly loadingDetails = new Map<string, Promise<void>>()
   private draining?: Promise<void>
   private stopping = false
-  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations: Conversations, private readonly refresh: () => void) {}
+  constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations: Conversations,
+    private readonly ownership: Ownership, private readonly refresh: () => void) {}
 
   pump() {
     if (this.stopping || this.draining) return
@@ -155,7 +157,8 @@ export class Worker {
     const validation = validating !== undefined
     const writable = canEdit(project.mode) && item.kind !== 'review' && !item.fork && !item.draft
     const commenting = !job.localOnly && canComment(project.mode) && project.platform !== 'local'
-    const publishing = project.mode === 'publish' && project.platform !== 'local'
+    const publishing = !job.localOnly && project.mode === 'publish' && project.platform !== 'local'
+    const coordinated = item.kind === 'mine' && !!project.ownership
     const assertCurrent = () => {
       signal.throwIfAborted()
       const current = this.store.get('item', item.id)
@@ -165,6 +168,11 @@ export class Worker {
         throw new Superseded('工作项或权限已变化，已停止旧任务。')
       }
       const rules = this.store.settings
+      if (coordinated && (!job.ownershipRevision || this.store.localClaim(current)?.revision !== job.ownershipRevision ||
+        current.source !== item.source || current.authorId !== item.authorId || current.fork || target.viewer !== project.viewer ||
+        target.remoteId !== project.remoteId || target.ownership?.alias !== project.ownership?.alias)) {
+        throw new Superseded('PR 归属或本机会话已变化。')
+      }
       if (job.automatic !== false && (job.kind === 'review' && reviewSkipReason(current, rules) || job.kind === 'edit' && !rules.autoFix || job.kind === 'implement' && !rules.autoImplement ||
         validation && !rules.autoValidate || item.kind === 'issue' && !rules.pullIssues || item.kind === 'task' && item.platform === 'azure' && !rules.pullTasks)) {
         throw new Superseded('当前工作项已不符合自动化规则。')
@@ -178,6 +186,11 @@ export class Worker {
         throw new Superseded('评审意见已更新或解决，未按旧评论继续处理。')
       }
     }
+    const verifyOwner = coordinated ? async () => {
+      assertCurrent()
+      await this.ownership.verify(item, job.ownershipRevision)
+      assertCurrent()
+    } : undefined
     let active: TaskRun = { ...job, state: 'running', stage: '准备代码', started: Date.now() }
     const stage = (name: string) => {
       if (signal.aborted) return
@@ -193,6 +206,18 @@ export class Worker {
     let ownedChanges = false
     try {
       assertCurrent()
+      if (verifyOwner) {
+        stage('核对 PR 归属与本机会话')
+        try { await verifyOwner() } catch (error) {
+          signal.throwIfAborted()
+          throw new Superseded(messageOf(error))
+        }
+      }
+      if (job.localOnly && item.kind === 'mine' && (job.kind === 'edit' || job.kind === 'answer')) {
+        if (!writable) throw new Superseded('本地修改权限已变化。')
+        if (project.platform !== 'local') await assertHead(this.clientFor(project, settings), item)
+        assertCurrent()
+      }
       if (item.detailsDeferred) {
         await this.loadReviewDetails(item.id)
         assertCurrent()
@@ -200,7 +225,9 @@ export class Worker {
         if (!loaded || loaded.detailsDeferred || loaded.base !== item.base) throw new Superseded('PR 详情已变化，请重新同步。')
         Object.assign(item, { description: loaded.description, checks: loaded.checks, comments: loaded.comments })
       }
-      const linked = validation || job.kind === 'chat' ? await this.conversations.resolve(item, project) : undefined
+      const linked = coordinated || validation || job.kind === 'chat'
+        ? await this.conversations.resolve(item, project).catch(error => { throw new Superseded(messageOf(error)) }) : undefined
+      if (coordinated && !linked) throw new Superseded('没有可用的本机开发会话。')
       const useLocalSource = linked && await revision(linked.cwd, item.base).catch(() => '') === item.base
       const source = useLocalSource ? linked.cwd : await sourceFor(project, this.store.home)
       const work = isWork(item)
@@ -243,6 +270,11 @@ export class Worker {
       if (!linked) tree = await allocate()
       const ask = async (kind: TaskRun['kind'], canWrite: boolean, instruction: string, comments: Comment[] = []) => {
         assertCurrent()
+        if (canWrite && verifyOwner) {
+          await verifyOwner()
+          await this.conversations.resolve(item, project)
+          assertCurrent()
+        }
         const original = !canWrite ? linked : undefined
         const cwd = original?.cwd || tree?.path
         if (!cwd) throw new Error('未准备评审工作树。')
@@ -367,7 +399,7 @@ export class Worker {
           if (changed && publishing) {
             stage('验证通过，正在同步远端')
             const client = this.clientFor(project, settings)
-            published = await publishTree(this.store, project, item, checkout, client, signal, assertCurrent, verifiedDiff)
+            published = await publishTree(this.store, project, item, checkout, client, signal, assertCurrent, verifiedDiff, undefined, verifyOwner)
           }
         }
         reply([summary, verification && `ReviewFlow 验证：${verification}`, changed && !published ? '改动保存在本地独立工作树，未推送。' : ''].filter(Boolean).join('\n\n'))
@@ -383,7 +415,7 @@ export class Worker {
       }
       if (decisions.length) {
         const client = commenting && settings.autoReply ? this.clientFor(project, settings) : undefined
-        await applyDecisions(this.store, published ? { ...item, head: published.sha } : item, decisions, changed, client, assertCurrent)
+        await applyDecisions(this.store, published ? { ...item, head: published.sha } : item, decisions, changed, client, assertCurrent, verifyOwner)
         assertCurrent()
       }
       const latest = this.store.get('item', item.id)!

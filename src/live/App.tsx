@@ -79,8 +79,11 @@ export default function LiveApp() {
         version.current = result.version
         setData(result)
         if (!loaded.current) {
-          const id = new URLSearchParams(location.search).get('item')
+          const params = new URLSearchParams(location.search)
+          const id = params.get('item')
           const item = result.items.find(entry => entry.id === id)
+          const view = item?.kind ?? params.get('view')
+          if (view === 'mine' || view === 'review') setChoice(view)
           if (item) setOverlay({ kind: 'details', id: item.id, tab: initialTab(item) })
           loaded.current = true
         }

@@ -43,7 +43,8 @@ function remoteTarget(store: Store, project: Project, tree: Checkout, signal: Ab
   }
 }
 
-export async function publishTree(store: Store, project: Project, item: WorkItem, tree: Checkout, client: PlatformClient, signal: AbortSignal, assertCurrent: () => void, verified: string, target = remoteTarget(store, project, tree, signal)) {
+export async function publishTree(store: Store, project: Project, item: WorkItem, tree: Checkout, client: PlatformClient, signal: AbortSignal, assertCurrent: () => void, verified: string,
+  target = remoteTarget(store, project, tree, signal), verifyOwner?: () => Promise<void>) {
   if (!allowedBranch(project, item, tree.branch) || tree.readOnly || tree.blocked) throw new Error('此分支不允许自动推送，变更已保存在独立工作树。')
   if (tree.session !== item.session || tree.project !== project.id || item.project !== project.id) throw new Error('工作项与目标仓库不一致。')
   const status = await inspectTree(tree)
@@ -68,6 +69,7 @@ export async function publishTree(store: Store, project: Project, item: WorkItem
   store.put('tree', saved)
   assertCurrent()
   if (await target.current() !== expected) throw new Error('等待提交期间远端分支已变化，已保留本地提交。')
+  await verifyOwner?.()
   assertCurrent()
   await target.send(sha)
   if (await target.current() !== sha) throw new Error('远端未确认该提交，已保留工作树。')

@@ -13,7 +13,8 @@ import { cleanupReason, compare, localReview, previewChanges, release, validateR
 import { clientFor, type ClientFactory } from './providers'
 import type { Feed } from './providers/api'
 import { assign, ingestTask, reconcile } from './reconcile'
-import { discussionToken } from './ownPr'
+import { discussionToken, localEditBlocker } from './ownPr'
+import { Ownership, type OwnershipApi } from './ownership'
 import { sampleSource } from './sample'
 import { Store } from './store'
 import { clean, credentialPattern, hash, InputError, localPath, messageOf, randomId, run } from './system'
@@ -53,6 +54,7 @@ export class Service {
   worker: Worker
   readonly approvals: ManualApprovals
   readonly conversations: Conversations
+  readonly ownership: Ownership
   private syncPromise?: Promise<void>
   private scheduled = false
   private stopped = false
@@ -62,9 +64,10 @@ export class Service {
   private cleaning = false
   diagnostics: Diagnostics
 
-  constructor(readonly store: Store, readonly factory: ClientFactory = clientFor, assistant?: Assistant, threads?: ThreadReader) {
+  constructor(readonly store: Store, readonly factory: ClientFactory = clientFor, assistant?: Assistant, threads?: ThreadReader, ownershipApi?: OwnershipApi) {
     this.conversations = new Conversations(store, threads)
-    this.worker = new Worker(store, assistant ?? localAssistant(store.home), factory, this.conversations, () => this.wake())
+    this.ownership = new Ownership(store, this.conversations, ownershipApi)
+    this.worker = new Worker(store, assistant ?? localAssistant(store.home), factory, this.conversations, this.ownership, () => this.wake())
     this.approvals = new ManualApprovals(store)
     this.diagnostics = {
       codex: '检测中', claude: '检测中', git: '检测中', database: store.location, syncing: [],
@@ -317,7 +320,7 @@ export class Service {
     if (!this.cleaning) this.worker.pump()
   }
 
-  submit(value: unknown) {
+  submit(value: unknown, options: { localEdit?: boolean } = {}) {
     const data = z.object({ item: short, text: z.string().trim().min(1).max(12000), intent: z.enum(['ask', 'answer', 'suggest']), nonce: z.string().uuid() }).parse(value)
     let item = this.store.get('item', data.item)
     if (item?.linked && isWork(item)) item = this.store.get('item', item.linked) ?? item
@@ -325,11 +328,16 @@ export class Service {
     if (!item.project) throw new InputError('请先确认任务的目标仓库。')
     const project = this.store.get('project', item.project)
     if (!project?.enabled) throw new InputError('目标仓库已停用。')
+    if (project.ownership && item.kind === 'mine' && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
     if (data.intent === 'answer' && !item.question) throw new InputError('这个问题已经处理，请刷新。', 409)
     const kind = data.intent === 'ask' ? 'chat' : data.intent === 'answer' ? 'answer' : item.kind === 'review' ? 'review' : 'edit'
+    if (options.localEdit) {
+      const reason = localEditBlocker(item, project)
+      if (reason || kind !== 'edit') throw new InputError(reason || '只能提交本地修改。', 409)
+    }
     if (kind === 'edit' && (!canEdit(project.mode) || item.fork)) throw new InputError('当前身份只允许询问与评审，不能修改代码。')
     const input = data.intent === 'answer' ? `问题：${item.question}\n答复：${data.text}` : data.text
-    const localOnly = kind === 'answer' && item.kind === 'review' && item.lastJob ? this.store.get('run', item.lastJob)?.localOnly : undefined
+    const localOnly = options.localEdit || (kind === 'answer' && item.lastJob ? this.store.get('run', item.lastJob)?.localOnly : undefined)
     this.store.transaction(() => {
       if (this.store.enqueue(item, kind, data.nonce, clean(input), false, { localOnly })) this.store.message(item.session, 'user', data.text, item.head)
     })
@@ -340,6 +348,7 @@ export class Service {
     const data = z.object({ item: short, head: short, comment: short, updated: z.number(), nonce: z.string().uuid() }).strict().parse(value)
     const item = this.store.get('item', data.item)
     if (!item || item.kind !== 'mine' || item.closed || !this.store.get('project', item.project)?.enabled) throw new InputError('只能复核自己开放 PR 的评论。')
+    if (this.store.get('project', item.project)?.ownership && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
     if (item.question || ['running', 'queued'].includes(item.state)) throw new InputError('请先完成当前 PR 的处理。', 409)
     const comment = item.comments.find(entry => entry.id === data.comment)
     const version = discussionToken(item, data.comment)

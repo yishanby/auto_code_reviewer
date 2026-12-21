@@ -41,9 +41,51 @@ npm run --silent cli -- recheck $mine.id $mine.version $commentId
 
 `server/reviewer.ts` 处理评审调度、远端版本复核与评审结果发布；`server/ownPr.ts` 处理自己 PR 的评论验证、修复决策和回复。两者共用 `Worker` 的串行队列、工作树与执行检查。CLI 通过 `POST /api/pr-command` 调用 `server/prCommands.ts`，复用工作台的 `Service`，不直接打开 SQLite 或启动第二个 Worker。
 
-### CLI 自动评审规则与 Skill
+### 两个独立的 Agent Skill
 
-项目级 [reviewflow-review Skill](.agents/skills/reviewflow-review/SKILL.md) 提供查找 PR、单次评审、跟踪作业、只读复核和规则管理流程。让支持 `.agents/skills` 的 Agent 在本仓库加载它，例如：「用 reviewflow-review 查看指定 PR 的评审结果，不启动新评审」。不需要 MCP。使用已运行的服务；若服务早于本次更新启动，先等作业结束再重启。
+在 ReviewFlow 仓库中使用支持 `.agents/skills` 的客户端。原 `reviewflow-review` 已拆分；已有调用请按 PR 归属改用以下名称。
+
+| Skill | 使用场景 | 示例 |
+| --- | --- | --- |
+| [auto-review](.agents/skills/auto-review/SKILL.md) | 评审他人 PR、本地比较、查看发现和待签核状态、配置持续评审 | 用 auto-review 查看该 PR 的评审结果，不启动新评审 |
+| [manage-my-pr](.agents/skills/manage-my-pr/SKILL.md) | 查看自己 PR 的来评、CI、冲突和批准状态，只读复核或经确认后在本地修复 | 用 manage-my-pr 复核这条评论，先不要改代码 |
+
+两个 Skill 都是按需加载的操作说明，不是后台进程。CLI 提交作业后即可退出。只需一个常驻的 ReviewFlow 服务负责同步、队列和执行；无需 MCP 或定时调用 Skill。若服务早于本次更新启动，先等作业结束再重启。需要登录后自动运行时，可让系统任务计划在用户登录时启动一次 `npm start`，工作目录为本仓库，使用有 Git 和模型访问权限的用户身份。不要重复启动多个服务。
+
+```powershell
+node --import tsx server/cli.ts dashboard --review
+node --import tsx server/cli.ts dashboard --mine
+node --import tsx server/cli.ts dashboard $itemId --open
+```
+
+`dashboard` 默认只返回本机链接；`--open` 在执行命令的机器上请求打开默认浏览器。`npm run api` 不提供网页。Dashboard 与 CLI 共用任务状态，关闭网页不会停掉服务。
+
+`show` 对自己的 PR 返回 `maintenance.canEditLocally`、阻塞原因和验证方式。用户确认修复范围后，执行 `node --import tsx server/cli.ts edit-mine $mine.id $mine.version "具体修改要求" --confirm`。只接受有本地修改权限的非草稿、非 fork 自有 PR。此作业及其问题续答即使在 `publish` 模式也不会推送或回帖。用 `job` 查看本地改动与验证结果，在「工作树」检查差异。该命令不会修改后台自动化设置。
+
+### 多台机器维护自己的 ADO PR
+
+跨机器协调按仓库显式启用，**所有参与机器**都必须使用相同 ADO 账号、仓库和个人别名。启用前先暂停其他未接入的维护实例；旧版和未启用的实例不会遵守此协议。它只限制「我的 PR」，不改变他人 PR 的自动评审、仓库授权、模型或 CI 配置。
+
+在 ReviewFlow 根目录执行以下命令，`$pr` 来自 `list mine` 后的 `show`。别名使用同一小写个人分支前缀，启用后不能切换。`enable` 仅保存本地配置，未认领的 PR 不再自动维护。不要在队列未清空时启用。
+
+```powershell
+function rf { node --import tsx server/cli.ts @args }
+rf ownership machine
+rf ownership enable $pr.project $pr.repository $alias --confirm
+rf ownership sessions $pr.id
+# 确认匹配的本机会话后再绑定，或在「我的 PR」详情中绑定。
+rf ownership bind $pr.id $pr.head $thread --confirm
+$o = rf ownership status $pr.id | ConvertFrom-Json
+rf ownership claim $pr.id $o.version --confirm
+```
+
+`status` 中 `unclaimed` 表示可认领；`other` 表示其他机器持有；`local` 且 `claimedHere=true` 才表示本机已认领。网页「核对归属」按需读取同一状态。解绑不会释放远端归属。换机时先等作业完成，在原机重新查 `status`，执行 `rf ownership transfer $pr.id $o.version $destinationMachine --confirm`，目标机器再绑定本地会话并按其 `status` 认领。`rf ownership release $pr.id $o.version --confirm` 只释放当前 PR，保留分支和其他记录。无超时抢占；原机丢失时需要人工核对，不能从其他机器强行接管。
+
+首次认领会在 `refs/heads/users/<alias>/reviewflow/ownership` 创建独立登记分支。后续更新用 ADO Pushes API 的 `oldObjectId` 做条件提交，并核对回执和远端内容。登记文件只包含格式版本、仓库与账号范围摘要、PR 编号、随机机器 ID 和归属代次。分支及提交历史对有权限的仓库成员可见；需要该分支的创建、贡献权限，可能触发仓库钩子。会话 ID、目录和对话不写入登记分支。机器 ID 保存在本机用户级 `ReviewFlow/machine-id`（Windows 为 `%LOCALAPPDATA%` 下，其他平台为 `$XDG_STATE_HOME` 或 `~/.local/state` 下），不要跨机复制。
+
+作业启动、写代码、推送及回复前复核归属。会话忙、提交不匹配、工作树不干净或远端不可用时不降级到无关联会话。自动作业启动前暂停的，在后续同步重新判断；已执行的写入不会盲目重试。遇到冲突或超时先查 `status`，不要重放旧命令。归属协调不迁移 Codex 会话，也不等同于对 PR 分支及评论的跨 API 原子事务。
+
+### CLI 自动评审规则
 
 ```powershell
 node --import tsx server/cli.ts rules list

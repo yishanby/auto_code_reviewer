@@ -62,6 +62,7 @@ export interface ProjectInput {
 
 export interface Project extends ProjectInput {
   id: string
+  ownership?: { alias: string; viewer: string; repository: string }
   branch?: string
   remoteId?: string
   projectGuid?: string
@@ -175,6 +176,7 @@ export interface LocalConversation {
 
 export interface ConversationLink {
   id: string
+  machine?: string
   item: string
   project: string
   thread: string
@@ -188,6 +190,7 @@ export interface TaskRun {
   kind: JobKind
   item: string
   itemKind?: Kind
+  ownershipRevision?: string
   session: string
   head: string
   input: string
