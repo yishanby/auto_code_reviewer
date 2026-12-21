@@ -26,7 +26,7 @@ function matchesWorkflow(job: TaskRun, item: WorkItem) {
   if (job.kind === 'review') return item.kind === 'review'
   if (job.kind === 'validate' || job.focusComment) return item.kind === 'mine'
   if (job.kind === 'implement') return isWork(item)
-  if (job.kind === 'edit') return item.kind === 'mine' || isWork(item)
+  if (job.kind === 'edit' || job.kind === 'publish') return item.kind === 'mine' || isWork(item)
   return true
 }
 
@@ -276,12 +276,42 @@ export class Worker {
         if (dirtyAtStart) {
           const digest = await changesDigest(checkout)
           const legacy = checkout.changeHash === digest ? null : await previewChanges(checkout)
-          if (legacy && (legacy.truncated || checkout.changeHash !== hash(legacy.patch)) || publishing && job.kind !== 'chat') throw new Error('工作树存在尚未确认的本地改动，未覆盖或推送。请先检查变更。')
+          const confirmedPublish = job.kind === 'publish' && publishing && checkout.changeHash === digest && (!job.input || job.input === digest)
+          if (!confirmedPublish && (legacy && (legacy.truncated || checkout.changeHash !== hash(legacy.patch)) || publishing && job.kind !== 'chat')) {
+            throw new Error('工作树存在尚未确认的本地改动，未覆盖或推送。请先检查变更。')
+          }
         }
         ownedChanges = true
         return checkout
       }
-      if (!linked) tree = await allocate()
+      if (!linked || job.kind === 'publish') tree = await allocate()
+      if (job.kind === 'publish') {
+        if (!publishing || !tree) throw new Error('当前仓库未启用自动发布或缺少工作树。')
+        if (!dirtyAtStart) throw new Error('工作树没有待推送的本地改动。')
+        stage('验证本地改动')
+        const verifiedDiff = await changesDigest(tree)
+        if (job.input && verifiedDiff !== job.input) throw new Error('工作树改动已与确认时的内容不一致，已取消推送。')
+        const verification = await verifyChanges(tree, project, signal)
+        if (verifiedDiff !== await changesDigest(tree)) {
+          ownedChanges = false
+          throw new Error('测试期间文件发生变化，已保留工作树但不发布未验证的改动。')
+        }
+        assertCurrent()
+        stage('验证通过，正在提交并推送')
+        const client = this.clientFor(project, settings)
+        const published = await publishTree(this.store, project, item, tree, client, signal, assertCurrent, verifiedDiff, undefined, verifyOwner)
+        this.store.message(item.session, 'codex', `ReviewFlow 验证：${verification}\n\n已提交并推送至远端分支 ${tree.branch}（${published.sha.slice(0, 8)}）。`, published.sha)
+        if (published.createdPr) {
+          const created = published.createdPr
+          const linkedPr = initialize(prId(project, created.number), project, 'mine', created.number)
+          this.store.put('item', { ...linkedPr, session: item.session, linked: item.id, title: item.title, author: project.account || '我', url: created.url, source: branch, target: item.target, base: sha, head: published.sha, updated: Date.now() })
+          this.store.put('tree', { ...this.store.get('tree', published.id)!, item: linkedPr.id })
+          this.finish(job, 'done', `已创建 PR #${created.number}`, { state: 'linked', source: branch, linked: linkedPr.id, checkResult: verification })
+          return
+        }
+        this.finish(job, 'done', '已更新远端 PR', { ...stats, checkResult: verification, state: 'done', source: work ? branch : item.source, head: published.sha, updated: Date.now(), fixToken: published.sha })
+        return
+      }
       const ask = async (kind: TaskRun['kind'], canWrite: boolean, instruction: string, comments: Comment[] = []) => {
         assertCurrent()
         if (canWrite && verifyOwner) {

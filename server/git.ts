@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, rmdirSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import type { Checkout, Project, Settings, WorkItem } from '../shared/model'
@@ -260,15 +260,101 @@ export async function changesDigest(tree: Checkout) {
   return hash(JSON.stringify(recorded))
 }
 
+function nearestDir(root: string, file: string, match: (dir: string) => boolean) {
+  let current = dirname(resolve(root, file))
+  while (within(root, current)) {
+    if (match(current)) return current
+    const parent = dirname(current)
+    if (parent === current || !within(root, parent)) break
+    current = parent
+  }
+  return undefined
+}
+
+function hasFileMatching(dir: string, pattern: RegExp) {
+  try { return readdirSync(dir).some(name => pattern.test(name)) } catch { return false }
+}
+
+function hasPythonRoot(dir: string) {
+  return ['pyproject.toml', 'pytest.ini', 'setup.cfg'].some(name => existsSync(join(dir, name))) ||
+    existsSync(join(dir, 'tests')) && hasFileMatching(join(dir, 'tests'), /^test_.*\.py$/i)
+}
+
+function packageTestCommand(dir: string, npmPath: string): [string, string[], string] | undefined {
+  const pkgPath = join(dir, 'package.json')
+  if (!existsSync(pkgPath)) return undefined
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> }
+    const testScript = pkg.scripts?.test?.trim()
+    if (testScript && !/no test specified/i.test(testScript)) return [process.execPath, [npmPath, 'test'], 'npm test']
+    if (pkg.scripts?.build?.trim()) return [process.execPath, [npmPath, 'run', 'build'], 'npm run build']
+  } catch { return undefined }
+  return undefined
+}
+
+function detectTargets(root: string, files: string[], npmPath: string) {
+  const targets = new Map<string, { cwd: string; program: string; args: string[]; label: string }>()
+  const add = (cwd: string, program: string, args: string[], label: string) => {
+    const rel = relative(root, cwd).replace(/\\/g, '/')
+    const key = `${label}\0${cwd}`
+    if (!targets.has(key)) targets.set(key, { cwd, program, args, label: rel ? `${label} (${rel})` : label })
+  }
+  for (const file of files) {
+    const lower = file.toLowerCase()
+    if (lower.endsWith('.py')) {
+      const dir = nearestDir(root, file, hasPythonRoot)
+      if (dir) add(dir, 'python', ['-m', 'pytest'], 'pytest')
+    } else if (lower.endsWith('.rs') || /(^|\/)cargo\.(toml|lock)$/.test(lower)) {
+      const dir = nearestDir(root, file, d => existsSync(join(d, 'Cargo.toml')))
+      if (dir) add(dir, 'cargo', ['test', '--locked'], 'cargo test')
+    } else if (/\.(c|m)?(j|t)sx?$/.test(lower) || /(^|\/)package(-lock)?\.json$/.test(lower)) {
+      const dir = nearestDir(root, file, d => existsSync(join(d, 'package.json')))
+      const command = dir && packageTestCommand(dir, npmPath)
+      if (dir && command) add(dir, command[0], command[1], command[2])
+    } else if (lower.endsWith('.cs') || lower.endsWith('.csproj') || lower.endsWith('.sln')) {
+      const dir = nearestDir(root, file, d => hasFileMatching(d, /\.(csproj|sln)$/i))
+      if (dir) add(dir, 'dotnet', ['test', '--no-restore'], 'dotnet test')
+    }
+  }
+  return [...targets.values()]
+}
+
+function runnerCwds(root: string, test: Exclude<Project['test'], 'none' | 'auto'>, files: string[]) {
+  const markers: Record<Exclude<Project['test'], 'none' | 'auto'>, (dir: string) => boolean> = {
+    node: d => existsSync(join(d, 'package.json')),
+    npm: d => existsSync(join(d, 'package.json')),
+    pytest: hasPythonRoot,
+    dotnet: d => hasFileMatching(d, /\.(csproj|sln)$/i),
+    cargo: d => existsSync(join(d, 'Cargo.toml')),
+  }
+  if (markers[test](root)) return [root]
+  const dirs = new Set<string>()
+  for (const file of files) {
+    const dir = nearestDir(root, file, markers[test])
+    if (dir) dirs.add(dir)
+  }
+  return dirs.size ? [...dirs] : [root]
+}
+
 export async function verifyChanges(tree: Checkout, project: Project, signal: AbortSignal) {
   await git(tree.path, ['diff', '--check', 'HEAD'], { signal })
   if (project.test === 'none') return 'git diff --check 通过；未配置项目测试'
   const npmPath = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
-  const commands: Record<Exclude<Project['test'], 'none'>, [string, string[]]> = {
+  const files = await changedFiles(tree)
+  if (project.test === 'auto') {
+    const targets = detectTargets(tree.path, files, npmPath)
+    if (!targets.length) return 'git diff --check 通过；未匹配到子项目测试'
+    for (const target of targets) await run(target.program, target.args, { signal, cwd: target.cwd, timeout: 600000 })
+    return `auto 验证通过：${targets.map(target => target.label).join('、')}`
+  }
+  const commands: Record<Exclude<Project['test'], 'none' | 'auto'>, [string, string[]]> = {
     node: [process.execPath, ['--test']], npm: [process.execPath, [npmPath, 'test']],
     pytest: ['python', ['-m', 'pytest']], dotnet: ['dotnet', ['test', '--no-restore']],
+    cargo: ['cargo', ['test', '--locked']],
   }
   const [program, args] = commands[project.test]
-  await run(program, args, { signal, cwd: tree.path, timeout: 600000 })
-  return `${project.test} 测试通过`
+  const cwds = runnerCwds(tree.path, project.test, files)
+  for (const cwd of cwds) await run(program, args, { signal, cwd, timeout: 600000 })
+  const scoped = cwds.map(cwd => relative(tree.path, cwd).replace(/\\/g, '/')).filter(Boolean)
+  return scoped.length ? `${project.test} 测试通过（${scoped.join('、')}）` : `${project.test} 测试通过`
 }

@@ -2,9 +2,9 @@ import type { Reviewer, ReviewPass, ReviewReport } from './review'
 
 export type Platform = 'local' | 'github' | 'azure'
 export type Mode = 'review' | 'comment' | 'edit' | 'publish'
-export type Verification = 'none' | 'node' | 'npm' | 'pytest' | 'dotnet'
+export type Verification = 'none' | 'auto' | 'node' | 'npm' | 'pytest' | 'dotnet' | 'cargo'
 export type Kind = 'mine' | 'review' | 'task' | 'issue'
-export type JobKind = 'review' | 'validate' | 'implement' | 'edit' | 'answer' | 'chat'
+export type JobKind = 'review' | 'validate' | 'implement' | 'edit' | 'answer' | 'chat' | 'publish'
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'superseded' | 'cancelled'
 export type State = 'idle' | 'queued' | 'running' | 'waiting' | 'done' | 'draft' | 'ignored' | 'failed' | 'linked' | 'local' | 'closed'
 export type Build = 'passed' | 'failed' | 'running' | 'none'
@@ -278,8 +278,11 @@ export function canReviewComment(project?: ProjectInput) {
   return !!project && project.platform !== 'local' && allowsWorkflow(project, 'review') && canComment(project.reviewMode ?? project.mode)
 }
 
-export const checkNames: Record<Verification, string> = { none: '仅检查差异', node: 'node --test', npm: 'npm test', pytest: 'python -m pytest', dotnet: 'dotnet test --no-restore' }
-export const jobNames: Record<JobKind, string> = { review: '代码评审', validate: '验证评论', implement: '实现任务', edit: '修改代码', answer: '继续处理', chat: '对话' }
+export const checkNames: Record<Verification, string> = {
+  none: '仅检查差异', auto: '自动检测（按改动子项目）', node: 'node --test', npm: 'npm test',
+  pytest: 'python -m pytest', dotnet: 'dotnet test --no-restore', cargo: 'cargo test --locked',
+}
+export const jobNames: Record<JobKind, string> = { review: '代码评审', validate: '验证评论', implement: '实现任务', edit: '修改代码', answer: '继续处理', chat: '对话', publish: '验证并推送' }
 export const label = (item: WorkItem) => item.kind === 'issue' ? `GitHub Issue #${item.number}` : item.kind === 'task' ? `${item.platform === 'local' ? '本地任务' : 'ADO Task'} #${item.number}` : item.platform === 'local' ? '本地评审' : `PR #${item.number}`
 
 export function buildStatus(checks: Check[]): Build {

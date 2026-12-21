@@ -22,7 +22,7 @@ const pullQuery = (teamNames: boolean) => `query ReviewFlow($owner:String!, $rep
           nodes { id databaseId body updatedAt url author { login } }
         } } }
         commits(last:1) @include(if:$checks) { nodes { commit { statusCheckRollup { contexts(first:100) { nodes {
-          ... on CheckRun { name status conclusion detailsUrl }
+          ... on CheckRun { name status conclusion detailsUrl title summary text annotations(first:10) { nodes { path annotationLevel title message } } }
           ... on StatusContext { context state description targetUrl }
         } } } } } }
       }
@@ -41,7 +41,12 @@ const optional = z.string().nullish()
 const author = z.object({ login: z.string() }).nullish()
 const commentSchema = z.object({ id: z.string(), databaseId: z.number().nullish(), author, state: optional, updatedAt: optional, body: optional, url: optional, commit: z.object({ oid: z.string() }).nullish() })
 const commentList = z.object({ nodes: z.array(commentSchema), pageInfo: z.object({ hasPreviousPage: z.boolean() }).optional() })
-const checkSchema = z.object({ name: optional, status: optional, conclusion: optional, detailsUrl: optional, context: optional, state: optional, description: optional, targetUrl: optional })
+const annotationSchema = z.object({ path: optional, annotationLevel: optional, title: optional, message: optional })
+const checkSchema = z.object({
+  name: optional, status: optional, conclusion: optional, detailsUrl: optional, title: optional, summary: optional, text: optional,
+  annotations: z.object({ nodes: z.array(annotationSchema) }).nullish(),
+  context: optional, state: optional, description: optional, targetUrl: optional,
+})
 const rollup = z.object({ contexts: z.object({ nodes: z.array(checkSchema) }) })
 const pull = z.object({
   number: z.number().int().positive(), title: z.string(), body: optional, url: z.string(), createdAt: z.string(), updatedAt: z.string(), author,
@@ -64,11 +69,41 @@ const issuesSchema = z.array(z.object({
   user: author, pull_request: z.unknown().optional(),
 }))
 
+function stripMarkup(raw?: string | null) {
+  if (!raw) return ''
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(tr|p|h[1-6]|li|div)>/gi, '\n')
+    .replace(/<\/(td|th)>/gi, ' | ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
 function status(context: z.infer<typeof checkSchema>): Check {
   const value = context.conclusion || context.state || context.status || ''
   const result: Build = ['SUCCESS', 'NEUTRAL'].includes(value) ? 'passed' : ['SKIPPED', 'STALE'].includes(value) ? 'none' :
     ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(value) ? 'failed' : 'running'
-  return { name: context.name || context.context || '检查', status: result, url: webLink(context.detailsUrl || context.targetUrl), detail: context.description || value }
+  let detail = context.description || context.title || value
+  if (result === 'failed') {
+    const annotations = (context.annotations?.nodes ?? [])
+      .map(note => [note.path, note.title, note.message].filter(Boolean).join(': ').trim())
+      .filter(Boolean)
+    const parts = [context.title, stripMarkup(context.summary), stripMarkup(context.text), ...annotations, context.description]
+      .map(part => (part || '').trim())
+      .filter(Boolean)
+    const unique = [...new Set(parts)]
+    if (unique.length) detail = unique.join('\n').slice(0, 4000)
+  }
+  return { name: context.name || context.context || '检查', status: result, url: webLink(context.detailsUrl || context.targetUrl), detail }
 }
 
 function adapt(project: Project, data: z.infer<typeof pull>, current: string): WorkItem {

@@ -9,6 +9,7 @@ import { project, review } from './support'
 import { identity, validIdentity } from '../server/auth'
 import { githubAccounts, githubAccountAuthorization } from '../server/githubAccounts'
 import { transport, type Transport } from '../server/providers/api'
+import { promptFor } from '../server/codex'
 
 const settings = defaults()
 const githubRepo = project()
@@ -467,4 +468,34 @@ test('a GitHub approval on an old commit never marks the newly pushed one as app
   }]))
   const [pr] = (await provider.sync(githubRepo, settings)).prs
   assert.equal(pr.myApproval, 'previous')
+})
+
+test('GitHub extracts failed check run HTML text and annotations and forwards them to Codex prompts', async () => {
+  const provider = github(githubRepo, { ...settings, pullIssues: false }, async () => graph([{
+    ...ghPull,
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [
+      {
+        name: 'GitOps/AdvancedSecurity', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://aka.ms/1es-gitops',
+        title: 'Dependency Review', summary: 'Dependency review detected vulnerable',
+        text: '<table><tr><td>vite</td><td>tools/app/package-lock.json</td><td>8.3.0</td><td>Critical</td></tr></table>',
+        annotations: { nodes: [{ path: 'tools/app/package-lock.json', annotationLevel: 'FAILURE', title: 'GHSA-1', message: 'Upgrade vite' }] },
+      },
+      { name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS', title: 'No alerts', text: 'verbose passing text' },
+    ] } } } }] },
+  }]))
+  const [pr] = (await provider.sync(githubRepo, settings)).prs
+  const failed = pr.checks.find(check => check.name === 'GitOps/AdvancedSecurity')!
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.detail || '', /Dependency Review/)
+  assert.match(failed.detail || '', /vite \| tools\/app\/package-lock\.json \| 8\.3\.0 \| Critical/)
+  assert.match(failed.detail || '', /GHSA-1: Upgrade vite/)
+  assert.doesNotMatch(failed.detail || '', /<table>/)
+  const passed = pr.checks.find(check => check.name === 'CodeQL')!
+  assert.equal(passed.detail, 'No alerts')
+  const prompt = promptFor({
+    kind: 'edit', cwd: '.', writable: true, item: pr, patch: '', comments: [], history: [],
+    instruction: 'Fix failing checks', signal: new AbortController().signal, onStage: () => {}, onThread: () => {},
+  })
+  assert.match(prompt, /tools\/app\/package-lock\.json/)
+  assert.doesNotMatch(prompt, /verbose passing text/)
 })
