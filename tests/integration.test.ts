@@ -994,6 +994,8 @@ test('enabled model panels resync the latest version, interrupt stale work, isol
   assert.ok(!needsApproval(done))
   assert.equal(published.length, 1)
   assert.equal(published[0].split('One shared issue').length, 2)
+  assert.match(published[0], /^\[ReviewFlow\] Code Review\n\n1 review finding\n\n/)
+  assert.doesNotMatch(published[0], /\p{Script=Han}/u)
   assert.doesNotMatch(published[0], /stale output/)
   assert.doesNotMatch(published[0], /Astra|Gemini|Opus/)
   assert.equal(store.rows('tree').length, 1)

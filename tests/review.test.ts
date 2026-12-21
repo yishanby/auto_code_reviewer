@@ -5,7 +5,8 @@ import { defaultPasses, planIssue, reviewFocus, type ReviewReport } from '../sha
 import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/claude'
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
 import { reviewPanel } from '../server/review'
-import { answer, project, review } from './support'
+import { completeReview } from '../server/reviewer'
+import { answer, project, review, testStore } from './support'
 
 function request(): AssistantRequest {
   return {
@@ -25,11 +26,33 @@ test('review passes have distinct prompts and reject malformed or redundant assi
   }
   for (const pass of defaultPasses) {
     const text = promptFor({ ...request(), pass })
+    assert.match(text, /English only/)
+    assert.doesNotMatch(text, /用简体中文回答/)
     assert.ok(text.includes(reviewFocus[pass.focus]))
     assert.match(text, /只读任务/)
     assert.match(text, /changed lines/)
   }
   assert.doesNotMatch(promptFor(request()), /独立评审维度/)
+  assert.match(promptFor(request()), /English only/)
+  assert.match(promptFor({ ...request(), kind: 'chat' }), /用简体中文回答/)
+  assert.match(promptFor({ ...request(), item: review(project({ platform: 'local' })) }), /用简体中文回答/)
+})
+
+test('invalid review prose never starts publication and an English retry preserves the file location', async context => {
+  const store = testStore(context)
+  const item = review(project())
+  const sent: string[] = []
+  const client = { async checkHead() { return item.head }, async review(_item: typeof item, body: string) { sent.push(body) } }
+  const run = (summary: string, text: string) => completeReview({
+    store, item, client, commenting: true, stage() {}, assertCurrent() {}, refresh() {},
+  }, answer({ summary, findings: [{ file: 'src/邀请.ts', line: 7, priority: 'P2', text }] }))
+  await assert.rejects(run('评审摘要', 'Check the address.'), /英文/)
+  await assert.rejects(run('Duplicate invites', 'The input 会导致重复邀请。'), /英文/)
+  assert.equal(sent.length, 0)
+  assert.equal(store.rows('publication').length, 0)
+  await run('Duplicate invites', 'Check the address.')
+  assert.equal(sent.length, 1)
+  assert.match(sent[0], /^\[ReviewFlow\] Code Review\n\nDuplicate invites\n\n- \*\*P2\*\* `src\/邀请.ts:7` Check the address\.\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
 })
 
 test('Claude Code is tool-free and accepts only a successful structured review', async () => {

@@ -23,8 +23,15 @@ export function queueReview(store: Store, item: WorkItem, trial: boolean) {
 }
 
 function reviewBody(output: AssistantOutput) {
-  const summary = output.findings.some(finding => finding.reviewers) ? `汇总 ${output.findings.length} 条评审建议` : output.summary
-  return ['[ReviewFlow] 代码评审', summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
+  const count = output.findings.length
+  const summary = output.findings.some(finding => finding.reviewers) ? `${count} review finding${count === 1 ? '' : 's'}` : output.summary
+  // Check only published prose, not file paths or localized panel labels.
+  for (const text of [summary, ...output.findings.map(finding => finding.text)]) {
+    if (!/[A-Za-z]/.test(text) || /(?!\p{Script=Latin})\p{Letter}/u.test(text)) {
+      throw new Error('评审内容不符合英文发布要求，未发送评论。请重新评审。')
+    }
+  }
+  return ['[ReviewFlow] Code Review', summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
 }
 
 interface ReviewContext {
@@ -60,7 +67,8 @@ export async function completeReview({ store, item, client, commenting, stage, a
   store.message(item.session, 'codex', summary, item.head)
   const token = reviewToken(item)
   if (client && commenting && result.findings.length) {
-    await once(store, `review:${item.id}:${token}`, marker => client.review(item, `${reviewBody(result)}\n\n${marker}`))
+    const body = reviewBody(result)
+    await once(store, `review:${item.id}:${token}`, marker => client.review(item, `${body}\n\n${marker}`))
     assertCurrent()
   }
   const note = result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings'

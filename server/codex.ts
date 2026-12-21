@@ -63,7 +63,10 @@ export function promptFor(request: AssistantRequest) {
     diff: patch.slice(0, 90000), diffTruncated: patch.length > 90000,
   }
   return [
-    '你是 ReviewFlow 的本地代码助手。用简体中文回答。只做软件功能开发、质量评审与测试设计。',
+    '你是 ReviewFlow 的本地代码助手。只做软件功能开发、质量评审与测试设计。',
+    kind === 'review' && item.platform !== 'local'
+      ? 'Write the PR review in English only, including summary and every findings[].text, regardless of the language of the PR or prior conversation. Preserve exact file paths and code identifiers.'
+      : '用简体中文回答。',
     taskPrompt[kind],
     ...(request.pass ? [`独立评审维度：${reviewFocus[request.pass.focus]}。${focusInstructions[request.pass.focus]}仅报告本维度的问题，不推断其他评审的结论。`] : []),
     writable ? '仅允许在当前独立工作树内编辑普通项目源文件和测试文件。' : '这是只读任务，禁止创建、修改或删除文件。',
