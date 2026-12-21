@@ -162,6 +162,12 @@ export async function inspectTree(tree: Checkout) {
   return { head, changed }
 }
 
+async function includesCommit(path: string, tip: string, ancestor: string) {
+  if (tip === ancestor) return true
+  const base = await git(path, ['--no-replace-objects', 'merge-base', oid(tip), oid(ancestor)], { allowed: [0, 1] })
+  return base.trim() === ancestor
+}
+
 export async function prepareTree(store: Store, project: Project, source: string, item: WorkItem, sha: string, readOnly: boolean, branch: string) {
   const id = hash([project.id, item.session, readOnly ? 'read' : 'write'].join('/')).slice(0, 18)
   const existing = store.get('tree', id) ?? (readOnly ? store.rows('tree')
@@ -170,13 +176,23 @@ export async function prepareTree(store: Store, project: Project, source: string
   if (existing) {
     if (relative(existing.source, source)) throw new InputError('源码目录已更改，请先检查该会话原工作树。')
     const status = await inspectTree(existing)
-    if (status.head !== existing.sha) throw new InputError('工作树 HEAD 已被外部更改，保留现场，请检查后再继续。')
+    if (status.head !== existing.sha) {
+      // Only adopt an external advance that is already part of this PR's synchronized history.
+      const samePr = item.kind === 'mine' && !item.fork && !item.closed && item.platform !== 'local' &&
+        !readOnly && !existing.readOnly && existing.item === item.id && existing.branch === branch &&
+        branch === item.source && sha === item.head
+      if (!samePr || status.changed || existing.blocked || !await includesCommit(existing.path, status.head, existing.sha) ||
+          !await includesCommit(existing.path, sha, status.head)) {
+        throw new InputError('工作树 HEAD 已被外部更改，保留现场，请检查后再继续。')
+      }
+    }
     if (readOnly && status.changed) throw new InputError('只读快照存在本地改动，已保留。')
-    if (existing.sha !== sha) {
+    if (status.head !== sha) {
       if (status.changed || existing.blocked) throw new InputError('远端已有新提交，本地工作树仍有改动。请先处理本地改动，系统不会强制覆盖。')
       await git(existing.path, ['checkout', '--detach', '--no-overwrite-ignore', oid(sha)])
     }
-    const updated = { ...existing, sha, item: item.id, changed: status.changed, branch, lastUsed: Date.now() }
+    const updated = { ...existing, sha, item: item.id, changed: status.changed,
+      changeHash: status.changed ? existing.changeHash : undefined, branch, lastUsed: Date.now() }
     store.put('tree', updated)
     return updated
   }
@@ -262,11 +278,10 @@ export async function changesDigest(tree: Checkout) {
 
 function nearestDir(root: string, file: string, match: (dir: string) => boolean) {
   let current = dirname(resolve(root, file))
-  while (within(root, current)) {
+  while (contains(root, current)) {
     if (match(current)) return current
-    const parent = dirname(current)
-    if (parent === current || !within(root, parent)) break
-    current = parent
+    if (current === root) break
+    current = dirname(current)
   }
   return undefined
 }
@@ -275,9 +290,12 @@ function hasFileMatching(dir: string, pattern: RegExp) {
   try { return readdirSync(dir).some(name => pattern.test(name)) } catch { return false }
 }
 
+const pythonTest = /^(?:test_.*|.*_test)\.py$/i
+
 function hasPythonRoot(dir: string) {
   return ['pyproject.toml', 'pytest.ini', 'setup.cfg'].some(name => existsSync(join(dir, name))) ||
-    existsSync(join(dir, 'tests')) && hasFileMatching(join(dir, 'tests'), /^test_.*\.py$/i)
+    existsSync(join(dir, 'tests')) && hasFileMatching(join(dir, 'tests'), pythonTest) ||
+    basename(dir).toLowerCase() !== 'tests' && hasFileMatching(dir, pythonTest)
 }
 
 function packageTestCommand(dir: string, npmPath: string): [string, string[], string] | undefined {
@@ -292,7 +310,7 @@ function packageTestCommand(dir: string, npmPath: string): [string, string[], st
   return undefined
 }
 
-function detectTargets(root: string, files: string[], npmPath: string) {
+export function detectTargets(root: string, files: string[], npmPath: string) {
   const targets = new Map<string, { cwd: string; program: string; args: string[]; label: string }>()
   const add = (cwd: string, program: string, args: string[], label: string) => {
     const rel = relative(root, cwd).replace(/\\/g, '/')
@@ -343,6 +361,7 @@ export async function verifyChanges(tree: Checkout, project: Project, signal: Ab
   const files = await changedFiles(tree)
   if (project.test === 'auto') {
     const targets = detectTargets(tree.path, files, npmPath)
+    if (!targets.length && project.mode === 'publish') throw new InputError('未匹配到子项目测试，已停止发布。请指定验证方式。')
     if (!targets.length) return 'git diff --check 通过；未匹配到子项目测试'
     for (const target of targets) await run(target.program, target.args, { signal, cwd: target.cwd, timeout: 600000 })
     return `auto 验证通过：${targets.map(target => target.label).join('、')}`

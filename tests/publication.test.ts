@@ -3,12 +3,51 @@ import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { changesDigest, git, inspectTree, localReview, prepareTree, revision, verifyChanges } from '../server/git'
+import { changesDigest, detectTargets, git, inspectTree, localReview, prepareTree, revision, verifyChanges } from '../server/git'
 import { publishTree, type PushTarget } from '../server/publish'
 import { sampleSource } from '../server/sample'
 import { initialize, type PlatformClient } from '../server/providers/api'
 import { Service } from '../server/service'
-import { project, testStore } from './support'
+import { directory, project, review, testStore } from './support'
+
+test('clean external worktree advances must be contained in the same PR before reuse', async context => {
+  const store = testStore(context)
+  const source = await sampleSource(store.home)
+  const repo = project({ path: source, mode: 'publish', test: 'auto' })
+  const { base, head } = await localReview({ ...repo, platform: 'local' })
+  const item = review(repo, { kind: 'mine', head: base })
+  const prepare = (sha: string) => prepareTree(store, repo, source, { ...item, head: sha }, sha, false, item.source)
+  const tree = await prepare(base)
+  await git(tree.path, ['checkout', '--detach', head])
+  await assert.rejects(prepare(base), /外部更改/)
+  assert.equal(await revision(tree.path, 'HEAD'), head)
+  const marker = join(tree.path, 'note.txt')
+  writeFileSync(marker, 'local edits')
+  await assert.rejects(prepare(head), /外部更改/)
+  await assert.rejects(verifyChanges(tree, repo, new AbortController().signal), /未匹配到子项目测试/)
+  await git(tree.path, ['add', 'note.txt'])
+  await git(tree.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'external update'])
+  const next = await revision(tree.path, 'HEAD')
+  store.put('tree', { ...tree, changed: true, changeHash: 'old' })
+  const adopted = await prepare(next)
+  assert.equal(adopted.sha, next)
+  assert.equal(adopted.changeHash, undefined)
+  store.put('tree', tree)
+  await git(tree.path, ['checkout', '--detach', head])
+  await prepare(next)
+  assert.equal(await revision(tree.path, 'HEAD'), next)
+})
+
+test('auto verification locates flat Python suites, tests directories and root packages once each', context => {
+  const root = directory(context)
+  mkdirSync(join(root, 'flat', 'r2'), { recursive: true })
+  mkdirSync(join(root, 'app', 'tests'), { recursive: true })
+  writeFileSync(join(root, 'flat', 'test_r2.py'), '')
+  writeFileSync(join(root, 'app', 'tests', 'test_view.py'), '')
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { build: 'tsc' } }))
+  const targets = detectTargets(root, ['flat/r2/flow.py', 'flat/test_r2.py', 'app/tests/test_view.py', 'app/view.py', 'index.ts'], 'npm')
+  assert.deepEqual(targets.map(t => t.label), ['pytest (flat)', 'pytest (app)', 'npm run build'])
+})
 
 test('publish only verified changes to a disposable local Git sink, then associate the returned PR', async context => {
   const store = testStore(context)
