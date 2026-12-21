@@ -47,7 +47,7 @@ const projectSchema = z.object({
   id: z.string().optional(), platform: z.enum(['local', 'github', 'azure']), slug: z.string().trim().max(2048),
   path: z.string().trim().max(900).default(''), identity: z.union([z.literal(''), ghRef, adoRef, z.string().regex(githubAccountRef)]).default(''),
   reviewEnabled: z.boolean().optional(), manageEnabled: z.boolean().optional(), reviewMode: z.enum(['review', 'comment']).optional(),
-  mode: z.enum(['review', 'comment', 'edit', 'publish']).default('review'), test: z.enum(['none', 'npm', 'node', 'dotnet', 'pytest']).default('none'),
+  mode: z.enum(['review', 'comment', 'edit', 'publish']).default('review'), test: z.enum(['none', 'auto', 'npm', 'node', 'dotnet', 'pytest', 'cargo']).default('none'),
   enabled: z.boolean().default(true), base: short.default('HEAD~1'), head: short.default('HEAD'), user: short.default(''),
   confirm: short.optional(),
 }).strict()
@@ -416,6 +416,27 @@ export class Service {
     this.store.transaction(() => {
       if (this.store.enqueue(item, 'chat', data.nonce, input, false, { focusComment: { id: data.comment, version } })) {
         this.store.message(item.session, 'user', `只读复核 ${comment.author} 的评论 · ${comment.location}`, item.head)
+      }
+    })
+    if (!this.cleaning) this.worker.pump()
+  }
+
+  publishLocal(value: unknown) {
+    const data = z.object({ item: short, head: short, changeHash: short, nonce: z.string().uuid() }).strict().parse(value)
+    const item = this.store.get('item', data.item)
+    const project = item && this.store.get('project', item.project)
+    if (!item || item.closed || item.draft || item.fork || item.kind === 'review') throw new InputError('只能推送自己管理的非草稿、非 fork 工作项。', 409)
+    if (!project?.enabled || project.platform === 'local' || !allowsWorkflow(project, item.kind)) throw new InputError('此仓库未启用远端自动发布。', 409)
+    if (project.mode !== 'publish' || project.test === 'none') throw new InputError('请先将仓库权限设为「自动发布」并选择验证方式。', 409)
+    if (project.ownership && item.kind === 'mine' && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
+    if (['running', 'queued'].includes(item.state)) throw new InputError('请先等待当前作业完成。', 409)
+    if (!isWork(item) && item.head !== data.head) throw new InputError('PR 提交已变化，请刷新后再确认。', 409)
+    const tree = this.store.rows('tree').find(entry => entry.session === item.session && !entry.readOnly)
+    if (!tree || !tree.changed || tree.blocked) throw new InputError('当前没有可推送的本地工作树改动。', 409)
+    if (!tree.changeHash || tree.changeHash !== data.changeHash) throw new InputError('工作树改动已变化，请刷新 diff 后再确认推送。', 409)
+    this.store.transaction(() => {
+      if (this.store.enqueue(item, 'publish', data.nonce, data.changeHash, false)) {
+        this.store.message(item.session, 'user', '确认验证并提交推送当前工作树改动', item.head)
       }
     })
     if (!this.cleaning) this.worker.pump()

@@ -45,6 +45,7 @@ const taskPrompt: Record<JobKind, string> = {
   edit: '根据已确认的要求或验证通过的评审建议修改当前工作树里的代码和对应测试。保留其他改动。不要自行扩展任务。',
   answer: '结合原问题和用户的明确答复继续处理同一工作项。如果允许写入，落实确认的变更及相应测试；否则只读说明，不改文件。',
   chat: '回答用户对这次工作的问题，依据实际文件和已有记录说明。只读，不做改动。',
+  publish: '验证并推送当前工作树已确认的本地改动。',
 }
 
 export function promptFor(request: AssistantRequest) {
@@ -58,7 +59,12 @@ export function promptFor(request: AssistantRequest) {
     base: item.base, head: item.head, branch: item.source, target: item.target,
     unresolved: comments.map(({ id, thread, author, body, location, updated }) => ({ id, thread, author, body: body.slice(0, 3500), location, updated })),
     threadContext: related.map(({ thread, author, body, updated, resolved }) => ({ thread, author, body: body.slice(0, 1000), updated, resolved })),
-    lastQuestion: item.question, checks: item.checks.map(check => ({ name: check.name, status: check.status })),
+    lastQuestion: item.question,
+    checks: item.checks.map(check => ({
+      name: check.name, status: check.status,
+      ...(check.status === 'failed' && check.detail ? { detail: check.detail.slice(0, 3500) } : {}),
+      ...(check.url ? { url: check.url } : {}),
+    })),
     recentConversation: history.slice(-12).map(message => ({ role: message.role, text: message.text.slice(0, 2000) })),
     diff: patch.slice(0, 90000), diffTruncated: patch.length > 90000,
   }

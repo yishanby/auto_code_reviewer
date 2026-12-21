@@ -137,6 +137,7 @@ function Chat({ item }: { item: WorkItem }) {
           <div><p>{message.text}</p><MessageTime message={message} /></div>
         </div>)}
       <JobControls item={current} />
+      <PublishLocal item={current} />
       {current.question && <div className="question-in-chat"><strong><Sparkles size={15} />Codex 等你确认</strong><p>{current.question}</p><Choices item={current} inline /></div>}
       <div ref={end} />
     </div>
@@ -163,6 +164,26 @@ export function FilePath({ path }: { path: string }) {
   </div>
 }
 
+function PublishLocal({ item }: { item: WorkItem }) {
+  const { data, post, busy } = useLive()
+  const project = findProject(data, item)
+  const tree = linkedTree(data, item)
+  if (!tree || tree.readOnly || !tree.changed || tree.blocked || !tree.changeHash || item.closed || item.draft || item.fork || item.kind === 'review' || !project?.enabled || project.platform === 'local') return null
+  if (project.mode !== 'publish' || project.test === 'none') {
+    return <p className="subtle">改动保存在本地独立工作树；如需直接在此验证并推送，请将仓库设为「自动发布」并配置验证方式。</p>
+  }
+  const active = ['running', 'queued'].includes(item.state)
+  async function publish() {
+    if (!tree?.changeHash) return
+    await post('publish-local', { item: item.id, head: item.head, changeHash: tree.changeHash, nonce: crypto.randomUUID() }, '已提交验证并推送任务')
+  }
+  return <div className="info-strip">
+    <GitBranch size={15} />
+    <span>本地工作树有已保存的修改（{tree.branch}）</span>
+    <button className="btn primary small" disabled={busy || active} onClick={publish}>验证并提交推送</button>
+  </div>
+}
+
 function Changes({ item }: { item: WorkItem }) {
   const { data, show } = useLive()
   const tree = linkedTree(data, item)
@@ -178,6 +199,7 @@ function Changes({ item }: { item: WorkItem }) {
   }, [tree?.id, tree?.sha, tree?.changeHash, item.state])
   if (!tree) return <Empty title="当前没有活动工作树"><span>历史记录会保留，执行时按需创建工作树。</span></Empty>
   return <div className="live-report">
+    <PublishLocal item={item} />
     <h3>源码仓库</h3><FilePath path={tree.source} />
     <h3>{tree.readOnly ? '只读快照' : '独立工作树'} · {tree.sha.slice(0, 10)}</h3><FilePath path={tree.path} />
     <p className="muted">{tree.readOnly ? '固定提交，只读模式' : `隔离检出 · 目标分支 ${tree.branch}`}</p>
@@ -219,6 +241,7 @@ function Summary({ item }: { item: WorkItem }) {
   return <div className="live-report">
     {item.kind === 'review' && <AuthorReview item={item} detail />}
     <JobControls item={item} />
+    <PublishLocal item={item} />
     <ManualVote item={item} />
     <div className="detail-binding">
       {linked && <button className="link" onClick={() => open(linked)}>{label(linked)}<ArrowRight size={14} /></button>}

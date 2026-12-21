@@ -78,6 +78,7 @@ async function api(req: IncomingMessage, url: URL, service: Service) {
     else if (path === '/api/assign') service.assign(value)
     else if (path === '/api/message') service.submit(value)
     else if (path === '/api/comments/recheck') service.recheck(value)
+    else if (path === '/api/publish-local') service.publishLocal(value)
     else if (path === '/api/approval/prepare') return service.approvals.prepare(value)
     else if (path === '/api/approval/confirm') await service.approvals.confirm(value)
     else if (path === '/api/tasks') return service.localTask(value)
