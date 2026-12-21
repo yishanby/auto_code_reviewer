@@ -74,6 +74,7 @@ export interface RunOptions {
   allowed?: number[]
   signal?: AbortSignal
   lines?: (line: string) => void
+  includeStderr?: boolean
 }
 
 export function run(program: string, args: string[], options: RunOptions = {}): Promise<string> {
@@ -124,7 +125,7 @@ export function run(program: string, args: string[], options: RunOptions = {}): 
       else if (code === null || !(options.allowed ?? [0]).includes(code)) {
         const detail = clean((stderr || stdout).trim()).slice(-1100)
         reject(new Error(`${program} 执行失败 (${code})${detail ? `：${detail}` : ''}`))
-      } else resolveResult(stdout)
+      } else resolveResult(options.includeStderr ? `${stdout}\n${stderr}` : stdout)
     })
     child.stdin.end(options.input ?? '')
   })

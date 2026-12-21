@@ -60,6 +60,11 @@ export interface ProjectInput {
   user: string
 }
 
+export interface GitHubAccounts {
+  accounts: { login: string; provider: 'gh' | 'gcm'; reference: string }[]
+  warnings: string[]
+}
+
 export interface Project extends ProjectInput {
   id: string
   ownership?: { alias: string; viewer: string; repository: string }

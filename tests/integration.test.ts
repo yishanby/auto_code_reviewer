@@ -430,6 +430,28 @@ test('HTTP integration: local-only API, signed webhook wakeups, validation, snap
   }
 })
 
+test('per-repository GitHub account bindings survive sync and a failed change leaves the old binding intact', async context => {
+  let deny = false
+  const { service, store } = setup(context, async () => answer(), {
+    ...mockProvider,
+    async verifyAccess() { if (deny) throw new Error('Denied') },
+    async sync(repo) { return feed({ ...repo, viewer: repo.identity.split(':')[1] }) },
+  })
+  const initial = store.settings.githubIdentity
+  const first = await service.project({ platform: 'github', slug: 'org/one', identity: 'gh:personal' })
+  await settle(service)
+  const second = await service.project({ platform: 'github', slug: 'org/two', identity: 'gcm:work_org' })
+  await settle(service)
+  assert.equal(store.get('project', first.id)?.viewer, 'personal')
+  assert.equal(store.get('project', second.id)?.viewer, 'work_org')
+  deny = true
+  await assert.rejects(service.project({ id: second.id, platform: 'github', slug: second.slug, identity: 'gh:personal' }), /Denied/)
+  assert.equal(store.get('project', second.id)?.identity, 'gcm:work_org')
+  assert.equal(store.get('project', first.id)?.identity, 'gh:personal')
+  assert.equal(store.settings.githubIdentity, initial)
+  await assert.rejects(service.project({ platform: 'azure', slug: 'org/team/repo', identity: 'gh:personal' }), /所选平台/)
+})
+
 test('model checks use a disposable example without PR data, history, credentials or review side effects', async context => {
   const gate = Promise.withResolvers<void>()
   const calls: Parameters<Assistant>[0][] = []

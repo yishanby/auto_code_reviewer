@@ -8,6 +8,7 @@ import { claudeProgram } from './claude'
 import { checkReviewModels, localAssistant } from './review'
 import { Conversations, type ThreadReader } from './conversations'
 import { validIdentity } from './auth'
+import { githubAccountRef } from './githubAccounts'
 import { ManualApprovals } from './approvals'
 import { cachedCommitTime, cleanupReason, compare, localReview, previewChanges, release, validateRoot, verifyProject } from './git'
 import { clientFor, type ClientFactory } from './providers'
@@ -44,7 +45,7 @@ const settingsSchema = z.object({
 
 const projectSchema = z.object({
   id: z.string().optional(), platform: z.enum(['local', 'github', 'azure']), slug: z.string().trim().max(2048),
-  path: z.string().trim().max(900).default(''), identity: z.union([z.literal(''), ghRef, adoRef]).default(''),
+  path: z.string().trim().max(900).default(''), identity: z.union([z.literal(''), ghRef, adoRef, z.string().regex(githubAccountRef)]).default(''),
   mode: z.enum(['review', 'comment', 'edit', 'publish']).default('review'), test: z.enum(['none', 'npm', 'node', 'dotnet', 'pytest']).default('none'),
   enabled: z.boolean().default(true), base: short.default('HEAD~1'), head: short.default('HEAD'), user: short.default(''),
   confirm: short.optional(),
@@ -304,9 +305,20 @@ export class Service {
     if (input.mode === 'publish' && input.test === 'none') throw new InputError('自动发布必须先配置项目测试。')
     if (input.path && this.store.rows('project').some(other => other.id !== id && other.path && !relative(other.path, input.path))) throw new InputError('此路径已绑定到另一个项目。')
     const project: Project = { ...current, ...input, id, sample: current?.sample || sample, syncError: undefined }
+    const changedIdentity = current?.identity !== project.identity
+    if (project.platform === 'github' && changedIdentity) {
+      project.viewer = undefined
+      project.account = undefined
+      project.lastSync = undefined
+    }
     validateRoot(this.store.settings.root, [project], this.store.home)
     if (project.enabled) {
       await verifyProject(project)
+      if (project.platform === 'github' && githubAccountRef.test(project.identity) && (changedIdentity || !current?.enabled)) {
+        const client = this.factory(project, this.store.settings)
+        if (!client.verifyAccess) throw new InputError('无法验证 GitHub 仓库访问权限。')
+        await client.verifyAccess()
+      }
       if (project.platform === 'local') {
         try { await localReview(project) } catch (error) {
           if (/revision|bad object|unknown revision/i.test(messageOf(error))) throw new InputError('对比基准或评审对象不存在。请确认仓库已有提交，并填写有效引用。')

@@ -1,5 +1,6 @@
 import type { Comment, Project, Settings, WorkItem } from '../../shared/model'
-import { authorization } from '../auth'
+import { authorization, identity } from '../auth'
+import { githubAccountRef } from '../githubAccounts'
 import { clean, InputError, run } from '../system'
 
 export interface Feed {
@@ -11,6 +12,7 @@ export interface Feed {
 }
 
 export interface PlatformClient {
+  verifyAccess?: () => Promise<void>
   resolveReviewAuthor?: (email: string) => Promise<string>
   latestCommitTime?: (item: WorkItem) => Promise<number>
   sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>, signal?: AbortSignal) => Promise<Feed>
@@ -44,12 +46,14 @@ function observeRetryAfter(project: Project, response: Response) {
 
 export function transport(project: Project, settings: Settings, azureHost: 'dev' | 'vssps' = 'dev'): Transport {
   const github = project.platform === 'github'
+  const pinned = github && githubAccountRef.test(identity(project, settings))
+  let verified: Promise<string> | undefined
   const origin = github ? 'https://api.github.com' : azureHost === 'vssps' ? 'https://vssps.dev.azure.com' : 'https://dev.azure.com'
   return async (path, body, verb, page) => {
     const remaining = azureCooldown(project)
     if (remaining) throw new InputError(`ADO 限流暂停中，${Math.ceil(remaining / 1000)} 秒后再试。`, 429)
-    const auth = await authorization(project, settings)
     if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) throw new InputError('无效的平台请求地址。')
+    const auth = await (pinned ? verified ??= authorization(project, settings) : authorization(project, settings))
     const method = verb || (body === undefined ? 'GET' : 'POST')
     const input = body === undefined ? undefined : JSON.stringify(body)
     if (github && auth === 'gh') {

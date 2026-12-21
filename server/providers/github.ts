@@ -1,9 +1,11 @@
 import { z } from 'zod'
 import type { Build, Check, Comment, Project, Settings, WorkItem } from '../../shared/model'
 import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
-import { messageOf } from '../system'
+import { InputError, messageOf } from '../system'
+import { identity } from '../auth'
+import { githubAccountRef } from '../githubAccounts'
 
-export const githubQuery = `query ReviewFlow($owner:String!, $repo:String!, $after:String, $checks:Boolean!) {
+const pullQuery = (teamNames: boolean) => `query ReviewFlow($owner:String!, $repo:String!, $after:String, $checks:Boolean!) {
   viewer { login }
   repository(owner:$owner,name:$repo) {
     id defaultBranchRef { name }
@@ -13,7 +15,7 @@ export const githubQuery = `query ReviewFlow($owner:String!, $repo:String!, $aft
         number title body url createdAt updatedAt isDraft isCrossRepository mergeable headRefName baseRefName headRefOid baseRefOid
         additions deletions changedFiles author { login }
         closingIssuesReferences(first:20) { nodes { number repository { nameWithOwner } } }
-        reviewRequests(first:50) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+        reviewRequests(first:50) { nodes { requestedReviewer { __typename ... on User { login } ${teamNames ? '... on Team { name }' : ''} } } }
         reviews(last:80) { pageInfo { hasPreviousPage } nodes { id author { login } state body updatedAt url commit { oid } } }
         comments(last:100) { nodes { id body updatedAt url author { login } } }
         reviewThreads(last:100) { nodes { isResolved isOutdated path line originalLine comments(first:50) {
@@ -28,6 +30,13 @@ export const githubQuery = `query ReviewFlow($owner:String!, $repo:String!, $aft
   }
 }`
 
+export const githubQuery = pullQuery(true)
+const graphErrors = z.object({ errors: z.array(z.object({ message: z.string(), path: z.array(z.union([z.number(), z.string()])).nullish() })) })
+
+function requiresTeamScope(message: string) {
+  return /['"]name['"] field requires/i.test(message) && /read:org|read:discussion/.test(message)
+}
+
 const optional = z.string().nullish()
 const author = z.object({ login: z.string() }).nullish()
 const commentSchema = z.object({ id: z.string(), databaseId: z.number().nullish(), author, state: optional, updatedAt: optional, body: optional, url: optional, commit: z.object({ oid: z.string() }).nullish() })
@@ -40,7 +49,7 @@ const pull = z.object({
   additions: z.number(), deletions: z.number(), changedFiles: z.number(),
   closingIssuesReferences: z.object({ nodes: z.array(z.object({ number: z.number(), repository: z.object({ nameWithOwner: z.string() }) })) }).nullish(),
   reviews: commentList, comments: commentList,
-  reviewRequests: z.object({ nodes: z.array(z.object({ requestedReviewer: z.object({ login: optional, name: optional }).nullish() })) }).nullish(),
+  reviewRequests: z.object({ nodes: z.array(z.object({ requestedReviewer: z.object({ __typename: optional, login: optional, name: optional }).nullish() })) }).nullish(),
   reviewThreads: z.object({ nodes: z.array(z.object({ isResolved: z.boolean(), isOutdated: z.boolean(), path: z.string(), line: z.number().nullish(), originalLine: z.number().nullish(), comments: commentList })) }),
   commits: z.object({ nodes: z.array(z.object({ commit: z.object({ statusCheckRollup: rollup.nullish() }) })) }).optional(),
 })
@@ -91,7 +100,8 @@ function adapt(project: Project, data: z.infer<typeof pull>, current: string): W
     const line = thread.line ?? thread.originalLine
     for (const row of thread.comments.nodes) note(row, root ? String(root) : '', `${thread.path}${line ? `:${line}` : ''}`, thread.isResolved || thread.isOutdated)
   }
-  const requests = data.reviewRequests?.nodes.flatMap(request => request.requestedReviewer?.login || request.requestedReviewer?.name || []) ?? []
+  const requests = data.reviewRequests?.nodes.flatMap(({ requestedReviewer: reviewer }) =>
+    reviewer?.login || reviewer?.name || (reviewer?.__typename === 'Team' ? '团队（名称不可见）' : [])) ?? []
   return {
     ...initialize(prId(project, data.number), project, isMine ? 'mine' : 'review', data.number),
     title: data.title, description: description(data.body), author: authorName, authorId: authorName, url: webLink(data.url), createdAt: date(data.createdAt), updated: date(data.updatedAt),
@@ -106,7 +116,12 @@ function adapt(project: Project, data: z.infer<typeof pull>, current: string): W
 export function github(project: Project, settings: Settings, api: Transport = transport(project, settings)): PlatformClient {
   const [owner, repo] = project.slug.split('/')
   const root = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  const pinned = githubAccountRef.exec(identity(project, settings))?.[2]
   return {
+    async verifyAccess() {
+      const remote = z.object({ full_name: z.string() }).parse(await api(root))
+      if (remote.full_name.toLowerCase() !== project.slug.toLowerCase()) throw new InputError('GitHub 返回的仓库与所选仓库不一致。', 409)
+    },
     async latestCommitTime(item) {
       let latest = 0
       let after: string | null = null
@@ -141,20 +156,31 @@ export function github(project: Project, settings: Settings, api: Transport = tr
       const links = new Map<number, string[]>()
       let after: string | null = null
       let checks = true
+      let teamNames = true
       let warning = ''
       let result = { ...project }
       for (let page = 0; page < 40; page++) {
-        const query = () => api('/graphql', { query: githubQuery, variables: { owner, repo, after, checks } })
-        let raw = await query()
-        const errors = z.object({ errors: z.array(z.object({ message: z.string(), path: z.array(z.union([z.number(), z.string()])).optional() })) }).safeParse(raw)
-        if (errors.success && errors.data.errors.length) {
-          if (checks && errors.data.errors.every(error => error.path?.includes('statusCheckRollup'))) {
+        let raw: unknown
+        for (;;) {
+          try {
+            raw = await api('/graphql', { query: teamNames ? githubQuery : pullQuery(false), variables: { owner, repo, after, checks } })
+          } catch (error) {
+            // gh api reports GraphQL errors on stderr instead of returning the response body.
+            if (!teamNames || !requiresTeamScope(messageOf(error))) throw error
+            teamNames = false
+            continue
+          }
+          const errors = graphErrors.safeParse(raw)
+          if (!errors.success || !errors.data.errors.length) break
+          if (teamNames && errors.data.errors.every(error => requiresTeamScope(error.message))) {
+            teamNames = false
+          } else if (checks && errors.data.errors.every(error => error.path?.includes('statusCheckRollup'))) {
             checks = false
             warning = '当前身份无法读取检查状态。'
-            raw = await query()
           } else throw new Error(`GitHub：${errors.data.errors[0].message}`)
         }
         const response = graph.parse(raw).data
+        if (pinned && response.viewer.login.toLowerCase() !== pinned.toLowerCase()) throw new InputError('GitHub 返回的账号与仓库绑定不一致。', 403)
         const repository = response.repository
         const current = project.user || response.viewer.login
         result = { ...result, account: current, viewer: response.viewer.login, branch: repository.defaultBranchRef?.name, remoteId: repository.id }

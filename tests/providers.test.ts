@@ -7,6 +7,7 @@ import { buildStatus, visibleInReviewList } from '../shared/model'
 import { repositorySlug } from '../shared/repository'
 import { project, review } from './support'
 import { identity, validIdentity } from '../server/auth'
+import { githubAccounts, githubAccountAuthorization } from '../server/githubAccounts'
 import { transport, type Transport } from '../server/providers/api'
 
 const settings = defaults()
@@ -351,6 +352,87 @@ test('identity selection never shares credential aliases implicitly across provi
   assert.equal(validIdentity('github', 'gh'), true)
   assert.equal(validIdentity('azure', 'az'), true)
   assert.equal(validIdentity('azure', 'gh'), false)
+  assert.equal(validIdentity('github', 'gh:personal'), true)
+  assert.equal(validIdentity('github', 'gcm:work_org'), true)
+  for (const input of ['gh:', 'gcm:--help', 'gh:two names', 'gcm:name\nhost=other', 'gh:https://github.com', 'gh:github_pat_example']) {
+    assert.equal(validIdentity('github', input), false)
+  }
+  assert.equal(validIdentity('azure', 'gh:personal'), false)
+  assert.equal(validIdentity('local', 'gcm:work_org'), false)
+})
+
+test('GitHub account discovery separates sources and does not expose helper diagnostics', async () => {
+  const result = await githubAccounts(async (program, args, options) => {
+    if (program === 'gh') {
+      assert.equal(args.includes('--show-token'), false)
+      return 'Personal\npersonal\nnot a login\n'
+    }
+    assert.equal(options?.includeStderr, true)
+    return 'work_org\r\nPersonal\r\n'
+  })
+  assert.deepEqual(result.accounts.map(account => account.reference), ['gh:Personal', 'gcm:work_org', 'gcm:Personal'])
+  const partial = await githubAccounts(async program => {
+    if (program === 'git') throw new Error('sensitive helper diagnostic')
+    return 'Personal'
+  })
+  assert.deepEqual(partial.accounts.map(account => account.login), ['Personal'])
+  assert.equal(partial.warnings.length, 1)
+  assert.doesNotMatch(JSON.stringify(partial), /sensitive/)
+})
+
+test('concurrent GitHub account requests verify each viewer and never use the global fallback', async context => {
+  const execute: Parameters<typeof githubAccountAuthorization>[2] = async (program, args, options) => {
+    if (program === 'gh') {
+      assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com', '--user', 'personal'])
+      return 'personal-fixture\n'
+    }
+    assert.deepEqual(args, ['credential-manager', 'get'])
+    assert.equal(options?.input, 'protocol=https\nhost=github.com\nusername=work_org\n\n')
+    return 'username=work_org\r\npassword=work-fixture\r\n\r\n'
+  }
+  let mismatched = false
+  context.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    assert.equal(url, 'https://api.github.com/user')
+    assert.equal(options.redirect, 'error')
+    const auth = new Headers(options.headers).get('authorization')
+    return Response.json({ login: mismatched || auth === 'Bearer personal-fixture' ? 'Personal' : 'work_org' })
+  })
+  const [personal, work] = await Promise.all([
+    githubAccountAuthorization('gh:personal', false, execute), githubAccountAuthorization('gcm:work_org', true, execute),
+  ])
+  assert.equal(personal, 'Bearer personal-fixture')
+  assert.equal(work, `Basic ${Buffer.from('x-access-token:work-fixture').toString('base64')}`)
+  mismatched = true
+  await assert.rejects(githubAccountAuthorization('gcm:work_org', false, execute), /身份.*不符/)
+  await assert.rejects(githubAccountAuthorization('gh:personal', false, async () => { throw new Error('private diagnostic') }),
+    (error: Error) => error.message.includes('重新登录') && !error.message.includes('private diagnostic'))
+})
+
+test('GitHub sync rejects a viewer mismatch even when the PR classification override matches', async () => {
+  const client = github({ ...githubRepo, identity: 'gh:work_org', user: githubUser.login }, settings, async () => graph([ghPull]))
+  await assert.rejects(client.sync(githubRepo, settings), /账号.*绑定不一致/)
+})
+
+test('GitHub sync omits only unavailable team names for a restricted account and keeps pagination and checks', async () => {
+  const queries: string[] = []
+  const limited = { ...settings, pullIssues: false }
+  const client = github(githubRepo, limited, async (_path, body) => {
+    const { query, variables } = body as { query: string; variables: { after?: string; checks: boolean } }
+    queries.push(query)
+    assert.equal(variables.checks, true)
+    if (queries.length === 1) return { errors: [{ message: "The 'name' field requires one of the following scopes: ['read:org', 'read:discussion']", path: null }] }
+    return graph([{ ...ghPull, number: variables.after ? 222 : 111,
+      reviewRequests: { nodes: [{ requestedReviewer: { login: 'Robin' } }, { requestedReviewer: { __typename: 'Team' } }] } }], !variables.after)
+  })
+  const result = await client.sync(githubRepo, limited)
+  assert.equal(queries.length, 3)
+  assert.match(queries[0], /on Team/)
+  for (const query of queries.slice(1)) assert.doesNotMatch(query, /on Team/)
+  assert.deepEqual(result.prs.map(pr => pr.number), [111, 222])
+  assert.deepEqual(result.prs[0].requested, ['Robin', '团队（名称不可见）'])
+  assert.equal(result.prs[0].checks.length, 2)
+  const denied = github(githubRepo, limited, async () => ({ errors: [{ message: 'Repository access denied' }] }))
+  await assert.rejects(denied.sync(githubRepo, limited), /Repository access denied/)
 })
 
 test('a GitHub approval on an old commit never marks the newly pushed one as approved', async () => {

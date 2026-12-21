@@ -3,7 +3,7 @@ import {
   ChevronRight, CircleAlert, ClipboardList, FolderGit2, GitBranch, GitPullRequest, KeyRound,
   LoaderCircle, LockKeyhole, Pencil, Plus, RefreshCw, Save, Settings2, Trash2,
 } from 'lucide-react'
-import { canEdit, checkNames, label, modeName, platformName, type Checkout, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
+import { canEdit, checkNames, label, modeName, platformName, type Checkout, type GitHubAccounts, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { repositorySlug } from '../../shared/repository'
 import { Dialog, Empty, Select, Toggle } from '../ui'
@@ -12,15 +12,32 @@ import { SourceIcon } from './Common'
 import { FilePath } from './Details'
 import { AuthorSettings } from './ReviewAuthors'
 
-function Identity({ platform, value, onChange, inherit = false }: { platform: Platform; value: string; onChange: (value: string) => void; inherit?: boolean }) {
+function accountLabel(reference: string) {
+  const [provider, login] = reference.split(':')
+  return `@${login} · ${provider === 'gh' ? 'GitHub CLI' : 'Git Credential Manager'}`
+}
+
+function Identity({ platform, value, onChange, inherit = false, accounts }: {
+  platform: Platform; value: string; onChange: (value: string) => void; inherit?: boolean; accounts?: GitHubAccounts
+}) {
   const { data } = useLive()
   const gh = platform === 'github'
   const defaultName = gh ? data.settings.githubIdentity : data.settings.azureIdentity
   const compatible = data.diagnostics.identities.filter(name => name.endsWith(gh ? '_TOKEN' : '_PAT'))
   const names = [...new Set([...(gh ? ['gh', 'REVIEWFLOW_GITHUB_TOKEN'] : ['az', 'REVIEWFLOW_ADO_PAT', 'AZURE_DEVOPS_EXT_PAT']), ...compatible, value].filter(Boolean))]
-  const display = (name: string) => name === 'gh' ? 'GitHub CLI（gh）' : name === 'az' ? 'Azure CLI（az）' : `${name}${data.diagnostics.identities.includes(name) ? '' : ' · 未设置'}`
+  const display = (name: string) => {
+    if (name === 'gh') return 'GitHub CLI（跟随当前账号）'
+    if (name === 'az') return 'Azure CLI（az）'
+    if (gh && name.includes(':')) return accountLabel(name)
+    return `${name}${data.diagnostics.identities.includes(name) ? '' : ' · 未设置'}`
+  }
   const options = names.map(name => ({ value: name, label: display(name) }))
-  if (inherit) options.unshift({ value: '', label: `继承平台默认 · ${display(defaultName)}` })
+  if (inherit) {
+    for (const account of accounts?.accounts ?? []) {
+      if (!names.includes(account.reference)) options.push({ value: account.reference, label: accountLabel(account.reference) })
+    }
+    options.unshift({ value: '', label: `继承平台默认 · ${display(defaultName)}` })
+  }
   return <Select label={`${platformName[platform]} 访问身份`} value={value} onChange={onChange} options={options} />
 }
 
@@ -30,7 +47,7 @@ export function Credentials() {
     <div className="form-body connection-help">
       <h3>GitHub</h3><p>默认通过本机 GitHub CLI 访问。先在终端运行 <code>gh auth login</code>，或使用只授权目标仓库的令牌环境变量。</p>
       <h3>Azure DevOps</h3><p>先在终端运行 <code>az login</code>，或配置 <code>REVIEWFLOW_ADO_PAT</code>。需要代码、工作项和构建读取权限，自动发布另需对应的写入权限。</p>
-      <h3>多账号</h3><p>在启动服务前设置不同环境变量，例如 <code>REVIEWFLOW_TEAM_TOKEN</code>、<code>REVIEWFLOW_TEAM_PAT</code>。重启服务后即可按仓库选择。页面只显示变量名。</p>
+      <h3>多账号</h3><p>添加或编辑 GitHub 仓库时，可选择本机 GitHub CLI 或 Git Credential Manager 中的指定账号。账号固定到该仓库，不切换全局登录。也可在服务启动前设置 <code>REVIEWFLOW_TEAM_TOKEN</code> 或 <code>REVIEWFLOW_TEAM_PAT</code>，按仓库选择变量名。</p>
       <h3>事件监听</h3><p>默认每 {data.settings.interval} 秒拉取一次。可选的 Webhook 只触发重新同步，不直接执行事件中的内容。</p>
       <div className="hook-line">GitHub · /hooks/github <span>{data.diagnostics.githubHook ? '已启用' : '未启用'}</span></div>
       <div className="hook-line">ADO · /hooks/azure <span>{data.diagnostics.azureHook ? '已启用' : '未启用'}</span></div>
@@ -52,6 +69,19 @@ export function ProjectDialog({ project }: { project?: Project }) {
   const [form, setForm] = useState(() => projectValues(project))
   const [confirm, setConfirm] = useState('')
   const [attempted, setAttempted] = useState(false)
+  const [accounts, setAccounts] = useState<GitHubAccounts>()
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    if (form.platform !== 'github') return
+    let current = true
+    setAccounts(undefined)
+    request<GitHubAccounts>('github-accounts').then(result => {
+      if (current) setAccounts(result)
+    }).catch(error => {
+      if (current) setAccounts({ accounts: [], warnings: [errorMessage(error)] })
+    })
+    return () => { current = false }
+  }, [form.platform, refresh])
   const update = (patch: Partial<ProjectInput>) => setForm(previous => ({ ...previous, ...patch }))
   const local = form.platform === 'local'
   const working = form.head === 'WORKTREE'
@@ -86,15 +116,24 @@ export function ProjectDialog({ project }: { project?: Project }) {
         {!local && !project && <label>仓库地址或标识<input autoFocus name="slug" value={form.slug} aria-invalid={invalid} aria-describedby={invalid ? 'project-error' : undefined} placeholder={form.platform === 'github' ? 'owner/repository 或 GitHub 链接' : '组织/项目/仓库 或 Azure DevOps 链接'} onChange={event => { update({ slug: event.target.value }); setConfirm('') }} onBlur={() => { if (slug) update({ slug }) }} /></label>}
         {invalid && <p id="project-error" className="error" role="alert">{issue}</p>}
         {!local && !project && <p className="first-sync">同步开放的 PR 和分配给你的任务。此仓库默认不自动评审，可在「我的评审」中按作者添加规则。</p>}
-        {!local && <><label>访问凭据<Identity platform={form.platform} value={form.identity} inherit onChange={identity => update({ identity })} /></label>
-          {!['gh','az'].includes(selected) && !data.diagnostics.identities.includes(selected) && <p className="error break-any">服务未检测到 {selected}，配置环境变量并重启后才能同步。</p>}
+        {!local && <><label>{form.platform === 'github' ? 'GitHub 账号与凭据' : '访问凭据'}<Identity platform={form.platform} value={form.identity} inherit accounts={form.platform === 'github' ? accounts : undefined} onChange={identity => { update({ identity }); setConfirm('') }} /></label>
+          {form.platform === 'github' && <>
+            <p>选择 @账号可固定此仓库的访问身份，不影响其他仓库。{' '}
+              <button className="link" type="button" disabled={!accounts || busy} onClick={() => setRefresh(n => n + 1)}>{accounts ? '刷新账号' : '正在读取账号…'}</button>
+            </p>
+            {accounts?.warnings.map(warning => <p className="error" key={warning}>{warning}</p>)}
+            {accounts && !accounts.accounts.length && <p>未找到已登录账号，请在终端登录 GitHub CLI 或 Git Credential Manager 后刷新。</p>}
+            {accounts && selected.includes(':') && !accounts.accounts.some(account => account.reference === selected) &&
+              <p className="error">未检测到已绑定的账号。请重新登录后刷新，不会改用默认账号。</p>}
+          </>}
+          {!selected.includes(':') && !['gh','az'].includes(selected) && !data.diagnostics.identities.includes(selected) && <p className="error break-any">服务未检测到 {selected}，配置环境变量并重启后才能同步。</p>}
         </>}
         <label>{local ? 'Git 仓库绝对路径' : '本地源码目录（可选）'}<input autoFocus={local} name="path" aria-invalid={local && attempted && !slug} readOnly={!!project && local} value={form.path} placeholder={local ? 'C:\\OpenSource\\my-project' : '留空时自动准备托管 Git 副本'} onChange={event => update({ path: event.target.value })} /></label>
         {local && attempted && !slug && <p className="error" role="alert">{issue}</p>}
         {local ? <>
           <div className="field-pair"><label>对比分支 / 基准<input disabled={working} value={working ? 'HEAD' : form.base} onChange={event => update({ base: event.target.value })} /></label><label>评审对象<input disabled={working} value={working ? '已跟踪的工作区变更' : form.head} onChange={event => update({ head: event.target.value })} /></label></div>
           <label className="check-field"><input type="checkbox" checked={working} onChange={event => update({ head: event.target.checked ? 'WORKTREE' : 'HEAD' })} />监听当前仓库已跟踪文件的未提交改动</label>
-        </> : <label>我的账号标识（可选）<input value={form.user} onChange={event => update({ user: event.target.value })} placeholder={form.platform === 'github' ? '默认使用当前 GitHub 账号' : '默认使用当前账号，可指定用户 ID 或账号名'} /></label>}
+        </> : <label>PR 归属标识（可选，不改变登录身份）<input value={form.user} onChange={event => update({ user: event.target.value })} placeholder={form.platform === 'github' ? '留空使用所选 GitHub 账号' : '默认使用当前账号，可指定用户 ID 或账号名'} /></label>}
         <div className="field-pair">
           <label>自动化权限<Select label="自动化权限" value={form.mode} options={Object.entries(modeName).filter(([key]) => !local || ['review', 'edit'].includes(key)).map(([value, label]) => ({ value, label }))} onChange={input => { const mode = input as Mode; update({ mode, test: canEdit(mode) ? form.test : 'none' }); setConfirm('') }} /></label>
           <label>验证方式<Select label="验证方式" disabled={!canEdit(form.mode)} value={form.test} options={Object.entries(checkNames).map(([value, label]) => ({ value, label }))} onChange={test => update({ test: test as Verification })} /></label>
@@ -156,7 +195,9 @@ export function Repositories() {
       {data.projects.map(project => <div className="connected-row" key={project.id}>
         <SourceIcon platform={project.platform} size={22} />
         <div><strong>{project.slug}{project.sample && <small>本地样例</small>}</strong><div className="code-path" title={project.path}>{project.path || '按需准备托管 Git 副本'}</div>
-          <div className="subtle">{project.platform === 'local' ? `${project.head} 对比 ${project.base}` : `${project.identity || '继承平台身份'}${project.account ? ` · ${project.account}` : ''}`}</div>
+          <div className="subtle">{project.platform === 'local' ? `${project.head} 对比 ${project.base}` : project.platform === 'github'
+            ? `${project.identity.includes(':') ? accountLabel(project.identity) : project.identity || '继承平台身份'}${project.viewer ? ` · 已同步 @${project.viewer}` : ''}`
+            : `${project.identity || '继承平台身份'}${project.account ? ` · ${project.account}` : ''}`}</div>
         </div>
         <span className="access-label"><LockKeyhole size={13} />{modeName[project.mode]}</span>
         <span className={`repo-status ${project.enabled && !project.syncError ? 'ok' : ''}`}><i />{!project.enabled ? '已暂停' : data.diagnostics.syncing.includes(project.id) ? '同步中' : project.syncError ? '同步异常' : project.lastSync ? `${timeAgo(project.lastSync, time)}同步` : '待同步'}</span>

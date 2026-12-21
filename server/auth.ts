@@ -1,4 +1,5 @@
 import type { Project, Settings } from '../shared/model'
+import { githubAccountAuthorization, githubAccountRef } from './githubAccounts'
 import { credentialPattern, InputError } from './system'
 
 let cachedAzure: { token: string; expiresOnTimestamp: number } | undefined
@@ -22,7 +23,7 @@ export function identity(project: Project, settings: Settings) {
 
 export function validIdentity(platform: Project['platform'], value: string) {
   if (platform === 'local') return !value
-  if (platform === 'github' && value === 'gh') return true
+  if (platform === 'github' && (value === 'gh' || githubAccountRef.test(value))) return true
   if (platform === 'azure' && value === 'az') return true
   return credentialPattern.test(value) && (platform === 'github' ? value.endsWith('_TOKEN') : value.endsWith('_PAT'))
 }
@@ -30,6 +31,7 @@ export function validIdentity(platform: Project['platform'], value: string) {
 export async function authorization(project: Project, settings: Settings, git = false) {
   const name = identity(project, settings)
   if (project.platform === 'github' && name === 'gh') return 'gh'
+  if (project.platform === 'github' && githubAccountRef.test(name)) return githubAccountAuthorization(name, git)
   if (project.platform === 'azure' && name === 'az') return azureCli()
   if (!validIdentity(project.platform, name)) throw new InputError('凭据类型与平台不匹配。GitHub 选用 _TOKEN，Azure DevOps 选用 _PAT。')
   const token = process.env[name]?.trim()

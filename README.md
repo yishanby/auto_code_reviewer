@@ -132,10 +132,12 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 
 | 平台 | 标识 | 认证 |
 | --- | --- | --- |
-| GitHub.com | `owner/repo` | 本机 `gh auth login`，或设置 `REVIEWFLOW_GITHUB_TOKEN` |
+| GitHub.com | `owner/repo` | 本机 GitHub CLI、Git Credential Manager 或 `REVIEWFLOW_GITHUB_TOKEN` |
 | Azure DevOps Services | `组织/项目/仓库` | 本机 `az login`，或 `REVIEWFLOW_ADO_PAT` / `AZURE_DEVOPS_EXT_PAT` |
 
 - Azure DevOps 可直接粘贴 `https://dev.azure.com/组织/项目/_git/仓库` 或 `https://组织.visualstudio.com/项目/_git/仓库`（含旧版 `DefaultCollection` 和 PR 链接）。路径中的 `%20` 会还原为空格。选择发布或修改权限时，请在授权框输入解析后的完整标识，不是原始 URL。
+- **按仓库选择 GitHub 账号**：在「仓库与凭据 → 添加仓库 / 编辑 → GitHub 账号与凭据」选择 `@账号 · GitHub CLI` 或 `@账号 · Git Credential Manager`。`gh` 跟随当前账号，`gh:登录名` 与 `gcm:登录名` 固定到指定来源和账号，不切换全局登录。新增账号后点击「刷新账号」。保存已启用仓库的新绑定前会核对实际登录名和仓库读取权限；失败时保留原设置。同步、Git 访问、评论和审批均使用该仓库的绑定；账号失效、身份不符或权限不足时不回退。组织 SSO 和仓库写权限仍需单独授权。「PR 归属标识」仅用于分类，不影响访问身份。
+- 如果 GitHub 账号可读取 PR 但不能读取组织团队名称，ReviewFlow 会省略该字段并显示「团队（名称不可见）」，无需扩大权限。仓库本身不可访问时仍会报错。
 - 默认身份可以按平台选择；每个项目可单独覆盖。更多账号在启动服务前设置 `REVIEWFLOW_<别名>_TOKEN`（GitHub）或 `REVIEWFLOW_<别名>_PAT`（ADO），别名用大写字母、数字或下划线。重启后在下拉框选变量名。仅保存引用，不要将令牌放进仓库地址、源码或聊天中。Azure CLI 可通过 `REVIEWFLOW_AZURE_TENANT_ID` 指定租户。
 - 读取阶段需允许读取仓库代码、PR 和评论。GitHub 还需按需开放 Issues、Checks、提交状态读取；ADO 还需 Build、Work Items 读取。发布评论、投票、推送或建 PR 须有相应平台权限。应用里的设置不会提升平台权限。
 - 远端项目的本地目录可以留空，此时按需在数据目录下初始化托管 Git 副本。提供目录时会核对 `origin`。Git 分支和提交内容通过 Git 获取，不在你的日常目录中切换分支。首次获取大型仓库可能需要较长时间。

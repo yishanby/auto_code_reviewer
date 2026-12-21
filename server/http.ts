@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { extname, resolve } from 'node:path'
 import { z } from 'zod'
 import { prCommand } from './prCommands'
+import { githubAccounts } from './githubAccounts'
 import { Service } from './service'
 import { InputError, messageOf, within } from './system'
 
@@ -52,6 +53,7 @@ async function api(req: IncomingMessage, url: URL, service: Service) {
   if (req.headers['x-reviewflow-client'] !== 'local') throw new InputError('请使用 ReviewFlow 本地界面。', 403)
   if (req.method === 'GET') {
     const query = url.searchParams
+    if (path === '/api/github-accounts') return githubAccounts()
     if (path === '/api/workspace') return Number(query.get('since')) === store.version ? { version: store.version } : store.snapshot(service.diagnostics)
     if (path === '/api/history') return store.messages(query.get('session') || '', 5000)
     if (path === '/api/conversations') return service.conversations.candidates(query.get('item') || '', query.get('thread') || undefined)
