@@ -193,7 +193,7 @@ export function Automation() {
     </section>
     <section className="panel setting-block">
       <AuthorSettings />
-      <div className="rule"><div><strong>仅显示自动评审范围</strong><p>默认进入「我的评审」，列表和 CLI 只显示规则匹配的开放、已发布 PR。ADO 评审详情按需加载。</p></div>
+      <div className="rule"><div><strong>仅显示自动评审范围</strong><p>默认进入「我的评审」。只显示和自动评审规则匹配、已发布且近 14 天创建或有代码提交的开放 PR。ADO 详情按需加载。</p></div>
         <Toggle label="仅显示自动评审范围" checked={!!settings.onlyAutoReviews} onChange={onlyAutoReviews => update({ onlyAutoReviews })} /></div>
       {data.projects.some(project => project.platform === 'local' && !project.sample) && rule('autoReviewLocal', '自动评审本地 Git 变更', '只适用于本地 Git 对比，不影响 GitHub 或 Azure DevOps 的 PR。')}
     </section>

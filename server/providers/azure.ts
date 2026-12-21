@@ -1,6 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
-import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
+import { azureCooldown, date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { hash, InputError, messageOf } from '../system'
 
 const user = z.object({ id: z.string(), displayName: z.string().optional(), uniqueName: z.string().optional(), vote: z.number().optional() })
@@ -108,7 +109,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     const vote = detail.reviewers.find(person => person.id.toLowerCase() === repo.viewer?.toLowerCase())?.vote || 0
     return { ...initialize(prId(project, number), repo, mine ? 'mine' : 'review', number),
       myApproval: vote >= 5 ? 'approved' : vote < 0 ? 'changes' : 'pending',
-      title: detail.title, description: description(detail.description), updated: date(detail.creationDate), url: prLink(number), author: display(detail.createdBy),
+      title: detail.title, description: description(detail.description), createdAt: date(detail.creationDate), updated: date(detail.creationDate), url: prLink(number), author: display(detail.createdBy),
       authorId: detail.createdBy.id, authorAccount: detail.createdBy.uniqueName, source: branch(detail.sourceRefName), target: branch(detail.targetRefName),
       head: detail.lastMergeSourceCommit?.commitId ?? '', base: detail.lastMergeTargetCommit?.commitId ?? '', fork: !!detail.forkSource,
       draft: !mine && settings.onlyAutoReviews ? detail.isDraft !== false : detail.isDraft, conflict: detail.mergeStatus === 'conflicts',
@@ -117,7 +118,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     }
   }
 
-  async function readPull(number: number, repo: Project, warn?: (message: string) => void) {
+  async function readPull(number: number, repo: Project, warn?: (message: string) => void, beforeDetails?: () => Promise<void>) {
     if (!repo.remoteId || !repo.viewer || !repo.account) throw new Error('请先同步仓库身份。')
     const optional = async (endpoint: string, message: string) => {
       try { return await request(endpoint) } catch (error) {
@@ -131,6 +132,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     if (detail.status !== 'active') return
     const item = summary(detail, repo)
     if (settings.onlyAutoReviews && item.kind === 'review' && item.draft) return item
+    await beforeDetails?.()
     const [notes, statuses, builds] = await Promise.all([
       request(`${path(number)}/threads`),
       optional(`${path(number)}/statuses?latestOnly=true`, '缺少 PR 状态读取权限或状态服务暂不可用。'),
@@ -163,6 +165,26 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
   }
 
   return {
+    async latestCommitTime(item) {
+      const seen = new Set<string>()
+      let latest = 0
+      let cursor = ''
+      do {
+        if (seen.has(cursor) || seen.size >= 100) throw new Error('ADO 提交分页不完整，未采用不完整的时间。')
+        seen.add(cursor)
+        const page: { continuation?: string } = {}
+        const params = new URLSearchParams({ '$top': '100', 'api-version': '7.1' })
+        if (cursor) params.set('continuationToken', cursor)
+        const raw = await api(`${path(item.number)}/commits?${params}`, undefined, undefined, page)
+        for (const commit of unwrap(z.object({ committer: z.object({ date: z.string() }) }), raw)) {
+          const time = date(commit.committer.date)
+          if (!time) throw new Error('ADO 提交时间无效。')
+          latest = Math.max(latest, time)
+        }
+        cursor = page.continuation || ''
+      } while (cursor)
+      return latest
+    },
     async resolveReviewAuthor(email) {
       const path = `/${organization}/_apis/identities?searchFilter=MailAddress&filterValue=${encodeURIComponent(email)}&queryMembership=None&api-version=7.1`
       const matches = unwrap(directoryUser, await directory(path)).filter(person =>
@@ -184,7 +206,17 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       }
       return { description: fresh.description, comments: fresh.comments, checks: fresh.checks, updated: fresh.updated }
     },
-    async sync(_project, _settings, tracked) {
+    async sync(_project, _settings, tracked, signal) {
+      // A successful ADO response may request a delay. Resume this read instead of restarting pagination.
+      const waitForQuota = async () => {
+        let remaining = azureCooldown(project)
+        while (remaining > 0) {
+          await delay(Math.min(remaining, 300000), undefined, { signal })
+          remaining = azureCooldown(project)
+        }
+        signal?.throwIfAborted()
+      }
+      await waitForQuota()
       const [metadata, connection] = await Promise.all([
         request(root), api(`/${organization}/_apis/connectionData?connectOptions=1&api-version=7.1-preview.1`),
       ])
@@ -196,8 +228,9 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       const prs: WorkItem[] = []
       let warning = ''
       const active = new Map<number, WorkItem>()
-      const pageSize = 500
+      const pageSize = settings.onlyAutoReviews ? 1000 : 500
       for (let offset = 0; ; offset += pageSize) {
+        await waitForQuota()
         const page = unwrap(pull, await request(`${prRoot}?searchCriteria.status=active&$top=${pageSize}&$skip=${offset}`))
         const previous = active.size
         for (const entry of page) {
@@ -212,14 +245,16 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
           prs.push({ ...item, detailsDeferred: true })
           continue
         }
-        const full = await readPull(item.number, result, message => { warning = message })
+        await waitForQuota()
+        const full = await readPull(item.number, result, message => { warning = message }, waitForQuota)
         if (full) prs.push(full)
       }
       let tasks: WorkItem[] = []
       let tasksRead = false
-      if (settings.pullTasks) {
+      if (settings.pullTasks && azureCooldown(project)) {
+        warning = 'ADO 要求暂停请求，已保留上次同步的工作项。'
+      } else if (settings.pullTasks) {
         try { tasks = await getTasks(result); tasksRead = true } catch (error) {
-          if (error instanceof InputError && error.status === 429) throw error
           warning = `工作项同步失败：${messageOf(error)}`
         }
       }

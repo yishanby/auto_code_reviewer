@@ -5,7 +5,7 @@ import { azure } from '../server/providers/azure'
 import { defaults } from '../server/store'
 import { buildStatus, visibleInReviewList } from '../shared/model'
 import { repositorySlug } from '../shared/repository'
-import { project } from './support'
+import { project, review } from './support'
 import { identity, validIdentity } from '../server/auth'
 import { transport, type Transport } from '../server/providers/api'
 
@@ -30,7 +30,7 @@ test('legacy visualstudio.com and current Azure URLs resolve to the same reposit
   }
 })
 const ghPull = {
-  number: 314, title: 'Invite members', body: 'Update invite flow', author: githubUser, updatedAt: '2026-01-02T00:00:00Z',
+  number: 314, title: 'Invite members', body: 'Update invite flow', author: githubUser, createdAt: '2025-11-10T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z',
   url: 'https://github.com/example/repository/pull/314', isDraft: false, isCrossRepository: false, mergeable: 'CONFLICTING',
   headRefName: 'changes', baseRefName: 'main', headRefOid: sha, baseRefOid: '0'.repeat(40), additions: 3, deletions: 2, changedFiles: 2,
   closingIssuesReferences: { nodes: [{ number: 128, repository: { nameWithOwner: 'example/repository' } }] },
@@ -98,6 +98,21 @@ test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals
   assert.match(writes[0].path, /pulls\/314\/comments\/442\/replies$/)
   assert.deepEqual(writes[1].body, { body: 'findings', event: 'COMMENT', commit_id: sha })
   assert.equal(writes[2].path, '/repos/example/repository/pulls')
+})
+
+test('GitHub distinguishes PR creation from discussion updates and checks every commit page', async () => {
+  const client = github(githubRepo, { ...settings, pullIssues: false }, async (_path, body) => {
+    const { variables } = body as { variables: { number?: number; after?: string } }
+    if (!variables.number) return graph([{ ...ghPull, author: { login: 'someone' } }])
+    const more = !variables.after
+    return { data: { repository: { pullRequest: { headRefOid: sha, baseRefOid: ghPull.baseRefOid, commits: {
+      pageInfo: { hasNextPage: more, endCursor: more ? 'page2' : null },
+      nodes: [{ commit: { committedDate: more ? '2025-11-12T00:00:00Z' : '2025-12-31T00:00:00Z' } }],
+    } } } } }
+  })
+  const [item] = (await client.sync(githubRepo, settings)).prs
+  assert.equal(item.createdAt, Date.parse(ghPull.createdAt))
+  assert.equal(await client.latestCommitTime!(item), Date.parse('2025-12-31T00:00:00Z'))
 })
 
 test('GitHub: issue permission failure does not erase issues or prevent reading PRs', async () => {
@@ -249,7 +264,7 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
 
 test('scoped Azure sync avoids per-PR fan-out and requires active published PRs even for tracked authors', async () => {
   const config = { ...settings, onlyAutoReviews: true, pullTasks: false, reviewRules: [{ project: azureRepo.id, author: 'azure:reviewer', enabled: true }] }
-  const published = { ...adoPull, createdBy: reviewer, isDraft: false }
+  const published = { ...adoPull, createdBy: reviewer, isDraft: false, creationDate: new Date().toISOString() }
   const entries = [published, { ...published, pullRequestId: 13, isDraft: true },
     { ...published, pullRequestId: 14, status: 'completed' }, { ...published, pullRequestId: 15, status: 'abandoned' },
     { ...published, pullRequestId: 16, isDraft: undefined }, { ...published, pullRequestId: 17, createdBy: { id: 'other' } }]
@@ -277,6 +292,18 @@ test('scoped Azure sync avoids per-PR fan-out and requires active published PRs 
   fresh = { ...published, status: 'completed' }
   await assert.rejects(synced.checkHead(pr), /已关闭/)
   assert.equal(calls.length, 5)
+})
+
+test('Azure PR activity uses the maximum committer time across pages, not the tip or the author date', async () => {
+  const client = azure(azureRepo, settings, async (path, _body, _verb, page) => {
+    const params = new URL(path, 'https://dev.azure.com').searchParams
+    assert.ok(page)
+    if (!params.has('continuationToken')) page.continuation = 'more+/='
+    else assert.equal(params.get('continuationToken'), 'more+/=')
+    return { value: [{ committer: { date: page.continuation ? '2026-12-01T00:00:00Z' : '2026-12-17T00:00:00Z' },
+      author: { date: '2026-12-20T00:00:00Z' } }] }
+  })
+  assert.equal(await client.latestCommitTime!(review(azureRepo)), Date.parse('2026-12-17T00:00:00Z'))
 })
 
 test('Azure: sync reads beyond 600 active PRs and fetches overlapping page entries only once', async () => {

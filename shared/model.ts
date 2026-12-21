@@ -115,6 +115,8 @@ export interface WorkItem {
   author: string
   authorId?: string
   authorAccount?: string
+  createdAt?: number
+  lastCommitAt?: number
   updated: number
   source: string
   target: string
@@ -296,8 +298,16 @@ export function autoReviews(item: WorkItem, settings: Settings) {
   return item.platform === 'local' ? settings.autoReviewLocal : !!activeReviewRule(item, settings)
 }
 
-export function visibleInReviewList(item: WorkItem, settings: Settings) {
-  return item.kind !== 'review' || !settings.onlyAutoReviews || (!item.closed && !item.draft && autoReviews(item, settings))
+export const reviewWindowDays = 14
+
+export function recentReviewActivity(item: WorkItem, now = Date.now()) {
+  const cutoff = now - reviewWindowDays * 86400000
+  return [item.createdAt, item.lastCommitAt].some(time => time !== undefined && time > 0 && time >= cutoff && time <= now)
+}
+
+export function visibleInReviewList(item: WorkItem, settings: Settings, now = Date.now()) {
+  if (item.kind !== 'review' || !settings.onlyAutoReviews) return true
+  return !item.closed && !item.draft && autoReviews(item, settings) && (item.platform === 'local' || recentReviewActivity(item, now))
 }
 
 export function reviewBlocker(item: WorkItem) {

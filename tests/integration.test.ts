@@ -11,7 +11,7 @@ import { Store } from '../server/store'
 import { Service } from '../server/service'
 import { httpServer } from '../server/http'
 import { prCommand } from '../server/prCommands'
-import { git, inspectTree, localReview, release, validateRoot } from '../server/git'
+import { cachedCommitTime, git, inspectTree, localReview, release, validateRoot } from '../server/git'
 import { sampleSource } from '../server/sample'
 import { reconcile } from '../server/reconcile'
 import { promptFor, type Assistant } from '../server/codex'
@@ -551,7 +551,7 @@ test('verified Azure rules apply atomically to future authors and filter only th
   await service.sync()
   assert.deepEqual(store.settings.reviewRules[0].passes, passes)
   assert.equal(store.rows('run').length, 0)
-  const pr = review(repo, { authorId: 'alice', myApproval: 'pending' })
+  const pr = review(repo, { authorId: 'alice', myApproval: 'pending', createdAt: Date.now() })
   prs.push(pr, { ...pr, id: 'draft', draft: true }, { ...pr, id: 'different', authorId: 'other' }, { ...pr, id: 'own', kind: 'mine' })
   reconcile(store, [feed(repo, prs)])
   assert.deepEqual(store.rows('run').map(job => job.item), [pr.id])
@@ -563,6 +563,47 @@ test('verified Azure rules apply atomically to future authors and filter only th
   assert.equal((await cli('show', pr.id)).readyToSignOff, true)
   store.put('item', { ...pr, state: 'done', reviewed: 'stale', findings: [] })
   assert.equal((await cli('show', pr.id)).readyToSignOff, false)
+})
+
+test('cached review activity includes a recent parent of a backdated tip and excludes commits on the target', async context => {
+  const root = directory(context)
+  const repo = project({ id: 'dates' })
+  const dir = join(root, 'repositories', 'dates.git')
+  await git(root, ['init', '--bare', '--quiet', dir])
+  const tree = (await git(dir, ['mktree'], { input: '' })).trim()
+  const commit = async (day: string, base?: string) => (await git(dir, ['-c', 'user.name=Sample', '-c', 'user.email=sample@example.org',
+    'commit-tree', tree, ...(base ? ['-p', base] : []), '-m', 'Sample'], { env: { GIT_COMMITTER_DATE: `${day}T00:00:00Z` } })).trim()
+  const base = await commit('2026-12-20')
+  const parent = await commit('2026-12-12', base)
+  const head = await commit('2026-11-01', parent)
+  const pr = review(repo, { base, head })
+  assert.equal(await cachedCommitTime(root, pr), Date.parse('2026-12-12T00:00:00Z'))
+  assert.equal(await cachedCommitTime(root, { ...pr, head: '1'.repeat(40) }), undefined)
+})
+
+test('scoped sync only looks up older matching PRs, caching by revision and ignoring comment changes', async context => {
+  const repo = project({ platform: 'azure', slug: 'org/team/repo' })
+  const old = review(repo, { authorId: 'alice', createdAt: 1, updated: Date.now() })
+  const fresh = { ...old, id: 'fresh', createdAt: Date.now() }
+  const calls: string[] = []
+  const { service, store } = setup(context, async () => answer(), {
+    ...mockProvider,
+    async sync() { return feed(repo, [{ ...old }, fresh, { ...old, id: 'draft', draft: true }, { ...old, id: 'other', authorId: 'bob' }]) },
+    async latestCommitTime(item) { calls.push(item.id); return 1 },
+  })
+  store.put('project', repo)
+  store.put('config', { ...store.settings, onlyAutoReviews: true, reviewRules: [ruleFor(old)] })
+  store.put('item', { ...fresh, state: 'done', findings: [], reviewed: reviewToken(fresh) })
+  const { cli } = await startCli(context, service)
+  await service.sync()
+  old.updated++
+  await service.sync()
+  assert.deepEqual(calls, [old.id])
+  assert.deepEqual((await cli('list', 'review')).items.map((item: WorkItem) => item.id), ['fresh'])
+  old.head = 'c'.repeat(40)
+  await service.sync()
+  assert.deepEqual(calls, [old.id, old.id])
+  assert.equal(store.rows('run').length, 0)
 })
 
 test('CLI local review is a separate, versioned switch and never rewrites PR maintenance settings', async context => {

@@ -10,7 +10,7 @@ export const githubQuery = `query ReviewFlow($owner:String!, $repo:String!, $aft
     pullRequests(states:[OPEN],first:15,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { endCursor hasNextPage }
       nodes {
-        number title body url updatedAt isDraft isCrossRepository mergeable headRefName baseRefName headRefOid baseRefOid
+        number title body url createdAt updatedAt isDraft isCrossRepository mergeable headRefName baseRefName headRefOid baseRefOid
         additions deletions changedFiles author { login }
         closingIssuesReferences(first:20) { nodes { number repository { nameWithOwner } } }
         reviewRequests(first:50) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
@@ -35,7 +35,7 @@ const commentList = z.object({ nodes: z.array(commentSchema), pageInfo: z.object
 const checkSchema = z.object({ name: optional, status: optional, conclusion: optional, detailsUrl: optional, context: optional, state: optional, description: optional, targetUrl: optional })
 const rollup = z.object({ contexts: z.object({ nodes: z.array(checkSchema) }) })
 const pull = z.object({
-  number: z.number().int().positive(), title: z.string(), body: optional, url: z.string(), updatedAt: z.string(), author,
+  number: z.number().int().positive(), title: z.string(), body: optional, url: z.string(), createdAt: z.string(), updatedAt: z.string(), author,
   isDraft: z.boolean(), isCrossRepository: z.boolean(), mergeable: optional, headRefName: z.string(), baseRefName: z.string(), headRefOid: z.string(), baseRefOid: z.string(),
   additions: z.number(), deletions: z.number(), changedFiles: z.number(),
   closingIssuesReferences: z.object({ nodes: z.array(z.object({ number: z.number(), repository: z.object({ nameWithOwner: z.string() }) })) }).nullish(),
@@ -94,7 +94,7 @@ function adapt(project: Project, data: z.infer<typeof pull>, current: string): W
   const requests = data.reviewRequests?.nodes.flatMap(request => request.requestedReviewer?.login || request.requestedReviewer?.name || []) ?? []
   return {
     ...initialize(prId(project, data.number), project, isMine ? 'mine' : 'review', data.number),
-    title: data.title, description: description(data.body), author: authorName, authorId: authorName, url: webLink(data.url), updated: date(data.updatedAt),
+    title: data.title, description: description(data.body), author: authorName, authorId: authorName, url: webLink(data.url), createdAt: date(data.createdAt), updated: date(data.updatedAt),
     source: data.headRefName, target: data.baseRefName, base: data.baseRefOid, head: data.headRefOid, draft: data.isDraft, fork: data.isCrossRepository,
     conflict: data.mergeable === 'CONFLICTING', files: data.changedFiles, added: data.additions, removed: data.deletions,
     checks: (data.commits?.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(status),
@@ -107,6 +107,34 @@ export function github(project: Project, settings: Settings, api: Transport = tr
   const [owner, repo] = project.slug.split('/')
   const root = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
   return {
+    async latestCommitTime(item) {
+      let latest = 0
+      let after: string | null = null
+      const query = `query ReviewFlowDates($owner:String!, $repo:String!, $number:Int!, $after:String) {
+        repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+          headRefOid baseRefOid commits(first:100,after:$after) { pageInfo { hasNextPage endCursor } nodes { commit { committedDate } } }
+        } }
+      }`
+      for (let page = 0; page < 100; page++) {
+        const raw = await api('/graphql', { query, variables: { owner, repo, number: item.number, after } })
+        const pr = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({
+          headRefOid: z.string(), baseRefOid: z.string(),
+          commits: z.object({ pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: optional }),
+            nodes: z.array(z.object({ commit: z.object({ committedDate: z.string() }) })) }),
+        }) }) }) }).parse(raw).data.repository.pullRequest
+        if (pr.headRefOid !== item.head || pr.baseRefOid !== item.base) throw new Error('GitHub PR 版本已变化。')
+        for (const { commit } of pr.commits.nodes) {
+          const time = date(commit.committedDate)
+          if (!time) throw new Error('GitHub 提交时间无效。')
+          latest = Math.max(latest, time)
+        }
+        if (!pr.commits.pageInfo.hasNextPage) return latest
+        const next = pr.commits.pageInfo.endCursor
+        if (!next || next === after) break
+        after = next
+      }
+      throw new Error('GitHub 提交分页不完整。')
+    },
     async sync() {
       const prs: WorkItem[] = []
       const tasks: WorkItem[] = []

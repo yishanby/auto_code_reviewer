@@ -33,8 +33,8 @@ const command = z.discriminatedUnion('action', [
 export type PrCommand = z.input<typeof command>
 
 function overview(item: WorkItem, repository: string) {
-  const { id, kind, platform, project, number, title, author, url, head, target, draft, state, lastJob } = item
-  return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, readyToSignOff: needsApproval(item) }
+  const { id, kind, platform, project, number, title, author, url, head, target, draft, state, lastJob, createdAt, lastCommitAt } = item
+  return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, createdAt, lastCommitAt, readyToSignOff: needsApproval(item) }
 }
 
 function versionOf(item: WorkItem, project: Project, ownershipRevision?: string) {

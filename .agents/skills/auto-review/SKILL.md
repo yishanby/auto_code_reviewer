@@ -44,7 +44,7 @@ rf rules local on|off <local-version> --confirm
 rf rules azure-add <project> <repository> <mode> <emails-comma-separated> <passes-json> --confirm
 ```
 
-`azure-add` 仅用于明确指定的 Azure DevOps 新作者，即使尚无 PR 也可按组织目录核对。逐一确认账号、仓库完整标识、权限模式和模型方案；全部通过才保存，不覆盖已有规则。开启「仅显示自动评审范围」后，`list review` 不含其他作者和草稿；`rules list` 可核对设置，`rules targets` 仍可查找其他已同步作者。
+`azure-add` 仅用于明确指定的 Azure DevOps 新作者，即使尚无 PR 也可按组织目录核对。逐一确认账号、仓库完整标识、权限模式和模型方案；全部通过才保存，不覆盖已有规则。开启「仅显示自动评审范围」后，列表和自动评审只含指定作者近 14 天创建或有代码提交的开放、已发布 PR。评论、审批和 CI 活动不延长窗口；待签核也不例外。不要用列表缺失推断 PR 已关闭。`rules list` 可核对设置，`rules targets` 仍可查找其他已同步作者。
 
 `passes-json` 为单个 JSON 数组参数，最多三个角色。使用用户选择的模型，不擅自切换模型或提供商。示例：`[{"reviewer":"astra","model":"gpt-6.3-astra","focus":"correctness"}]`。`enable` 省略分工会保留已有方案；`configure default` 恢复默认 Codex，不改变开关。
 

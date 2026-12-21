@@ -3,10 +3,34 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { Store } from '../server/store'
 import { assign, reconcile } from '../server/reconcile'
-import { autoReviews, needsApproval, noFindings, reviewAuthorKey, reviewToken } from '../shared/model'
+import { autoReviews, needsApproval, noFindings, reviewAuthorKey, reviewToken, visibleInReviewList } from '../shared/model'
 import { initialize } from '../server/providers/api'
 import { allowedBranch, once } from '../server/publish'
 import { directory, feed, project, review, ruleFor, testStore } from './support'
+
+test('scoped review list and automatic queue use a rolling 14-day creation-or-commit window', context => {
+  const store = testStore(context)
+  const repo = project()
+  const now = Date.parse('2026-12-21T00:45:00Z')
+  context.mock.method(Date, 'now', () => now)
+  const cutoff = now - 14 * 86400000
+  const old = review(repo, { id: 'old', createdAt: cutoff - 1, lastCommitAt: cutoff - 1, updated: now, myApproval: 'pending' })
+  const created = { ...old, id: 'created', createdAt: cutoff }
+  const committed = { ...old, id: 'committed', lastCommitAt: cutoff }
+  const unknown = { ...old, id: 'unknown', lastCommitAt: undefined }
+  const settings = { ...store.settings, onlyAutoReviews: true, reviewRules: [ruleFor(old)] }
+  store.put('config', settings)
+  const prs = [old, created, committed, unknown]
+  reconcile(store, [feed(repo, prs)])
+  assert.deepEqual(store.rows('run').map(job => job.item), ['created', 'committed'])
+  assert.deepEqual(prs.filter(pr => visibleInReviewList(pr, settings)).map(pr => pr.id), ['created', 'committed'])
+  assert.equal(visibleInReviewList(committed, settings, now + 1), false)
+  const pending = { ...old, state: 'done' as const, findings: [], reviewed: reviewToken(old) }
+  assert.ok(needsApproval(pending))
+  assert.equal(visibleInReviewList(pending, settings), false)
+  assert.equal(visibleInReviewList({ ...old, kind: 'mine' }, settings), true)
+  assert.equal(visibleInReviewList(old, { ...settings, onlyAutoReviews: false }), true)
+})
 
 test('automatic reviews default to off, including legacy all-author and unscoped settings', context => {
   const store = testStore(context)

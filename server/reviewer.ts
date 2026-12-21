@@ -1,4 +1,4 @@
-import { autoReviews, reviewBlocker, reviewToken, type Settings, type WorkItem } from '../shared/model'
+import { autoReviews, recentReviewActivity, reviewBlocker, reviewToken, reviewWindowDays, type Settings, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewReport } from '../shared/review'
 import type { AssistantOutput } from './codex'
 import type { PlatformClient } from './providers/api'
@@ -9,6 +9,9 @@ export function reviewSkipReason(item: WorkItem, settings: Settings) {
   const blocker = reviewBlocker(item)
   if (blocker) return blocker
   if (!autoReviews(item, settings)) return item.platform === 'local' ? '未开启本地自动评审' : '该仓库未开启此作者的自动评审'
+  if (settings.onlyAutoReviews && item.platform !== 'local' && !recentReviewActivity(item)) {
+    return item.lastCommitAt === undefined ? '等待确认 PR 提交时间' : `近 ${reviewWindowDays} 天未创建或提交代码`
+  }
   return ''
 }
 

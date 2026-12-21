@@ -12,7 +12,8 @@ export interface Feed {
 
 export interface PlatformClient {
   resolveReviewAuthor?: (email: string) => Promise<string>
-  sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>) => Promise<Feed>
+  latestCommitTime?: (item: WorkItem) => Promise<number>
+  sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>, signal?: AbortSignal) => Promise<Feed>
   reviewDetails?: (item: WorkItem) => Promise<Pick<WorkItem, 'description' | 'comments' | 'checks' | 'updated'>>
   checkHead: (item: WorkItem) => Promise<string>
   review: (item: WorkItem, body: string) => Promise<void>
@@ -20,7 +21,7 @@ export interface PlatformClient {
   createPr: (task: WorkItem, branch: string, base: string, body: string) => Promise<{ number: number; url: string }>
 }
 
-export type Transport = (path: string, body?: unknown, verb?: 'PUT') => Promise<unknown>
+export type Transport = (path: string, body?: unknown, verb?: 'PUT', page?: { continuation?: string }) => Promise<unknown>
 
 // A sync, the worker and the UI use different clients but share the same ADO quota.
 const azureCooldowns = new Map<string, number>()
@@ -44,7 +45,7 @@ function observeRetryAfter(project: Project, response: Response) {
 export function transport(project: Project, settings: Settings, azureHost: 'dev' | 'vssps' = 'dev'): Transport {
   const github = project.platform === 'github'
   const origin = github ? 'https://api.github.com' : azureHost === 'vssps' ? 'https://vssps.dev.azure.com' : 'https://dev.azure.com'
-  return async (path, body, verb) => {
+  return async (path, body, verb, page) => {
     const remaining = azureCooldown(project)
     if (remaining) throw new InputError(`ADO 限流暂停中，${Math.ceil(remaining / 1000)} 秒后再试。`, 429)
     const auth = await authorization(project, settings)
@@ -69,6 +70,7 @@ export function transport(project: Project, settings: Settings, azureHost: 'dev'
       const hint = response.status === 401 ? '身份未授权，请检查配置的环境变量' : response.status === 403 ? '权限不足或达到平台限制' : response.status === 404 ? '仓库或记录不存在，或无访问权限' : response.status === 429 ? '请求过于频繁，请调大同步间隔' : '请检查平台状态与权限'
       throw new Error(`${project.platform} HTTP ${response.status}：${hint}`)
     }
+    if (page) page.continuation = response.headers.get('x-ms-continuationtoken') || undefined
     const text = await response.text()
     if (text.length > 20_000_000) throw new Error('平台返回数据过大。')
     if (!text.trim()) return {}

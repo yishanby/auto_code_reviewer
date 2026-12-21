@@ -76,6 +76,19 @@ export async function sourceFor(project: Project, home: string) {
   return path
 }
 
+export async function cachedCommitTime(home: string, item: WorkItem) {
+  const repo = join(home, 'repositories', `${item.project}.git`)
+  if (!existsSync(repo) || existsSync(join(repo, 'shallow'))) return
+  const base = oid(item.base)
+  const head = oid(item.head)
+  const env = { GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' }
+  const objects = await git(repo, [`--git-dir=${repo}`, 'cat-file', '--batch-check=%(objecttype)'], { input: `${base}\n${head}\n`, env })
+  if (objects.trim().split(/\r?\n/).some(type => type !== 'commit')) return
+  // Committer dates need not be monotonic; a backdated tip can have a newer parent.
+  const log = await git(repo, [`--git-dir=${repo}`, 'log', '--format=%ct', `${base}..${head}`, '--'], { env })
+  return log.trim().split(/\r?\n/).reduce((latest, seconds) => Math.max(latest, Number(seconds) * 1000), 0)
+}
+
 export async function remoteHead(source: string, project: Project, settings: Settings, branch: string, signal?: AbortSignal) {
   const result = await git(source, ['ls-remote', '--heads', remoteUrl(project), `refs/heads/${refName(branch)}`], { env: await gitAuth(project, settings), signal })
   return result.trim() ? oid(result.split(/\s/)[0]) : ''

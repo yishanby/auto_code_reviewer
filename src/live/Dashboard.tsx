@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
-import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, visibleInReviewList, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
+import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, reviewWindowDays, visibleInReviewList, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { ApprovalFilter } from '../ApprovalBadge'
 import { ReviewSelection } from '../ReviewRules'
@@ -172,7 +172,7 @@ function ReviewToolbar({ eligible, picked, choose, author, local, approvalCount,
 }
 
 export function Dashboard() {
-  const { data, scope, setScope, show, go, busy, post } = useLive()
+  const { data, scope, setScope, show, go, busy, post, time } = useLive()
   const [filters, setFilters] = useState<Record<Scope, typeof cleanFilter>>({ mine: cleanFilter, review: cleanFilter, tasks: cleanFilter })
   const [selection, setSelection] = useState<Set<string>>(new Set())
   const choose = (items: WorkItem[]) => setSelection(new Set(items.map(selectionKey)))
@@ -192,7 +192,7 @@ export function Dashboard() {
   }
   const tasks = scope === 'tasks'
   const activeOnly = scope === 'review' && data.settings.onlyAutoReviews
-  const scoped = data.items.filter(item => visibleInReviewList(item, data.settings))
+  const scoped = data.items.filter(item => visibleInReviewList(item, data.settings, time))
   const list = scoped.filter(item => tasks ? isWork(item) : item.kind === scope)
   const authors = reviewAuthors(list)
   const selected = authors.get(filter.person)
@@ -227,8 +227,9 @@ export function Dashboard() {
           { value: '', label: '所有创建人' }, ...[...authors].map(([value, item]) => ({ value, label: `${authorLabel(item)} · ${platformName[item.platform]}` })).sort((left, right) => left.label.localeCompare(right.label)),
           ...(list.some(item => item.platform === 'local') ? [{ value: 'local', label: '本地 Git' }] : []),
         ]} />}
-        <Popup label="筛选" className="filter-menu" buttonClass={`btn small ${pending ? 'selected' : ''}`} trigger={<><ListFilter size={16} />筛选{pending || ''}</>}>
+        <Popup label="筛选" className="filter-menu" buttonClass={`btn small ${pending || activeOnly ? 'selected' : ''}`} trigger={<><ListFilter size={16} />{activeOnly ? `近 ${reviewWindowDays} 天 · ` : ''}筛选{pending || ''}</>}>
           {close => <><div className="filter-head"><strong>筛选</strong><button className="link" onClick={() => update(cleanFilter)}>重置</button></div>
+            {activeOnly && <p className="subtle">只显示近 {reviewWindowDays} 天创建或有代码提交的开放 PR。评论、构建和审批不计入。</p>}
             {!activeOnly && <label className="checkbox-line"><input type="checkbox" checked={filter.archived} onChange={event => update({ archived: event.target.checked })} />包含已关闭或暂停的工作项</label>}
             {scope === 'review' && <label className="checkbox-line"><input type="checkbox" checked={filter.approvals} onChange={event => update({ approvals: event.target.checked })} />仅看待我批准的 PR</label>}
             <label>状态<Select label="状态" value={filter.status} onChange={status => update({ status })} options={['', ...statuses].map(value => ({ value, label: value || '全部状态' }))} /></label>

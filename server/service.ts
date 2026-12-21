@@ -2,16 +2,16 @@ import { basename, relative } from 'node:path'
 import { z } from 'zod'
 import { repositorySlug } from '../shared/repository'
 import { planIssue, reviewers, reviewFocus } from '../shared/review'
-import { canEdit, isWork, manualReviewReason, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type WorkItem } from '../shared/model'
+import { autoReviews, canEdit, isWork, manualReviewReason, recentReviewActivity, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type Settings, type WorkItem } from '../shared/model'
 import { codexProgram, type Assistant } from './codex'
 import { claudeProgram } from './claude'
 import { checkReviewModels, localAssistant } from './review'
 import { Conversations, type ThreadReader } from './conversations'
 import { validIdentity } from './auth'
 import { ManualApprovals } from './approvals'
-import { cleanupReason, compare, localReview, previewChanges, release, validateRoot, verifyProject } from './git'
+import { cachedCommitTime, cleanupReason, compare, localReview, previewChanges, release, validateRoot, verifyProject } from './git'
 import { clientFor, type ClientFactory } from './providers'
-import type { Feed } from './providers/api'
+import { azureCooldown, type Feed, type PlatformClient } from './providers/api'
 import { assign, ingestTask, reconcile } from './reconcile'
 import { discussionToken, localEditBlocker } from './ownPr'
 import { Ownership, type OwnershipApi } from './ownership'
@@ -56,6 +56,7 @@ export class Service {
   readonly conversations: Conversations
   readonly ownership: Ownership
   private syncPromise?: Promise<void>
+  private readonly shutdown = new AbortController()
   private scheduled = false
   private stopped = false
   private poll?: NodeJS.Timeout
@@ -91,6 +92,7 @@ export class Service {
 
   async stop() {
     this.stopped = true
+    this.shutdown.abort()
     clearInterval(this.poll)
     clearTimeout(this.hookTimer)
     this.modelCheck?.controller.abort()
@@ -118,6 +120,31 @@ export class Service {
     return this.syncPromise
   }
 
+  private async loadReviewActivity(feed: Feed, client: PlatformClient, settings: Settings) {
+    let missing = 0
+    let error = ''
+    let budget = 10
+    for (const item of feed.prs) {
+      if (this.stopped) return
+      if (item.draft || item.closed || !autoReviews(item, settings)) continue
+      const previous = this.store.get('item', item.id)
+      if (previous?.head === item.head && previous.base === item.base && previous.target === item.target &&
+        previous.lastCommitAt !== undefined) item.lastCommitAt = previous.lastCommitAt
+      if (item.lastCommitAt !== undefined || recentReviewActivity(item)) continue
+      try {
+        if (item.head && item.base) item.lastCommitAt = await cachedCommitTime(this.store.home, item)
+        if (item.lastCommitAt === undefined && client.latestCommitTime && budget > 0 && !azureCooldown(feed.project)) {
+          budget--
+          item.lastCommitAt = await client.latestCommitTime(item)
+        }
+      } catch (failure) {
+        error ||= messageOf(failure)
+      }
+      if (item.lastCommitAt === undefined) missing++
+    }
+    if (missing) feed.warning = [feed.warning, `${missing} 个 PR 待核对提交日期，暂不显示或自动评审。`, error].filter(Boolean).join(' ')
+  }
+
   private async pull() {
     const projects = this.store.rows('project').filter(project => project.enabled)
     const settings = this.store.settings
@@ -128,11 +155,16 @@ export class Service {
     for (const project of projects) {
       if (this.stopped) return
       try {
-        const feed = project.platform === 'local'
-          ? { project, prs: [await localReview(project)], tasks: [], tasksRead: false }
-          : await this.factory(project, settings).sync(project, settings, tracked)
-        feeds.push(feed)
+        if (project.platform === 'local') {
+          feeds.push({ project, prs: [await localReview(project)], tasks: [], tasksRead: false })
+        } else {
+          const client = this.factory(project, settings)
+          const feed = await client.sync(project, settings, tracked, this.shutdown.signal)
+          if (settings.onlyAutoReviews) await this.loadReviewActivity(feed, client, settings)
+          feeds.push(feed)
+        }
       } catch (error) {
+        if (this.stopped) return
         const latest = this.store.get('project', project.id)
         const issue = messageOf(error)
         if (latest && JSON.stringify(latest) === JSON.stringify(project)) {
