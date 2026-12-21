@@ -945,7 +945,7 @@ test('a commit arriving between polls invalidates even a clean result and wakes 
   assert.equal(store.rows('publication').length, 0)
 })
 
-test('enabled model panels resync the latest version, interrupt stale work, isolate threads and post one merged comment', async context => {
+test('model panels resync, interrupt stale work and publish identical findings from separate reviewers independently', async context => {
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const calls: Parameters<Assistant>[0][] = []
@@ -989,15 +989,13 @@ test('enabled model panels resync the latest version, interrupt stale work, isol
   const done = store.get('item', remote.id)!
   assert.equal(done.state, 'done', done.note)
   assert.equal(done.reviewed, reviewToken(remote))
-  assert.equal(done.findings?.length, 1)
-  assert.deepEqual(done.findings![0].reviewers, ['astra', 'neon', 'opus'])
+  assert.deepEqual(done.findings?.map(finding => finding.reviewers), [['astra'], ['neon'], ['opus']])
   assert.ok(!needsApproval(done))
-  assert.equal(published.length, 1)
-  assert.equal(published[0].split('One shared issue').length, 2)
-  assert.match(published[0], /^\[ReviewFlow\] Code Review\n\n1 review finding\n\n/)
-  assert.doesNotMatch(published[0], /\p{Script=Han}/u)
-  assert.doesNotMatch(published[0], /stale output/)
-  assert.doesNotMatch(published[0], /Astra|Gemini|Opus/)
+  assert.equal(published.length, 3)
+  assert.equal(new Set(published).size, 3)
+  for (const body of published) {
+    assert.match(body, /^\[ReviewFlow\] Code Review\n\n\*\*P1\*\* `invite.mjs:2` One shared issue\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
+  }
   assert.equal(store.rows('tree').length, 1)
   assert.deepEqual(calls.slice(3).map(call => call.thread), ['thread-astra', 'thread-neon', undefined])
   assert.ok(calls.every(call => !call.writable && call.history.length === 0))
@@ -1033,7 +1031,7 @@ test('partial model failures are visible, never publish or approve, and a clean 
   assert.equal(partial.state, 'failed', partial.note)
   assert.equal(partial.reviewed, undefined)
   assert.equal(partial.reviewReports?.[2].summary, 'model unavailable')
-  assert.equal(partial.findings?.length, 1)
+  assert.deepEqual(partial.findings?.map(finding => finding.reviewers), [['astra'], ['neon']])
   assert.equal(needsApproval(partial), false)
   assert.equal(store.queued(), undefined)
   await assert.rejects(service.approvals.prepare({ item: pr.id, head: pr.head }), /已完成/)

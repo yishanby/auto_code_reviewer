@@ -112,6 +112,20 @@ test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals
   assert.equal(writes[2].path, '/repos/example/repository/pulls')
 })
 
+test('inline findings start independent GitHub and Azure threads on the right side', async () => {
+  const writes: { path: string; body: unknown }[] = []
+  const mock: Transport = async (path, body) => { writes.push({ path, body }); return {} }
+  const location = { file: 'src/example.ts', line: 7 }
+  const item = review(githubRepo)
+  await github(githubRepo, settings, mock).review(item, 'First issue', location)
+  assert.match(writes[0].path, /\/pulls\/19\/comments$/)
+  assert.deepEqual(writes[0].body, { body: 'First issue', commit_id: item.head, path: location.file, line: 7, side: 'RIGHT' })
+  await azure(azureRepo, settings, mock).review(review(azureRepo), 'Second issue', location)
+  assert.match(writes[1].path, /\/pullrequests\/19\/threads\?/)
+  assert.deepEqual(writes[1].body, { comments: [{ parentCommentId: 0, content: 'Second issue', commentType: 1 }], status: 1,
+    threadContext: { filePath: '/src/example.ts', rightFileStart: { line: 7, offset: 1 }, rightFileEnd: { line: 7, offset: 1 } } })
+})
+
 test('GitHub distinguishes PR creation from discussion updates and checks every commit page', async () => {
   const client = github(githubRepo, { ...settings, pullIssues: false }, async (_path, body) => {
     const { variables } = body as { variables: { number?: number; after?: string } }

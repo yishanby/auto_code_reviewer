@@ -30,12 +30,6 @@ export async function checkReviewModels(assistant: Assistant, passes: ReviewPass
   } finally { rmdirSync(cwd) }
 }
 
-function findingKey(finding: Finding) {
-  const file = finding.file.trim().replaceAll('\\', '/').replace(/^\.\//, '')
-  const text = finding.text.trim().replace(/\s+/g, ' ').replace(/[。.]+$/, '')
-  return JSON.stringify([file, finding.line, text])
-}
-
 export async function reviewPanel(passes: ReviewPass[], run: (pass: ReviewPass) => Promise<AssistantOutput>, progress: (reports: ReviewReport[]) => void): Promise<AssistantOutput> {
   const issue = planIssue(passes)
   if (issue) throw new Error(issue)
@@ -52,7 +46,7 @@ export async function reviewPanel(passes: ReviewPass[], run: (pass: ReviewPass) 
     progress([...reports])
     return result
   }))
-  const distinct = new Map<string, Finding>()
+  const findings: Finding[] = []
   const questions: string[] = []
   let choices: string[] = []
   for (const [index, result] of results.entries()) {
@@ -62,19 +56,11 @@ export async function reviewPanel(passes: ReviewPass[], run: (pass: ReviewPass) 
       questions.push(`${reviewerName(pass)}：${result.question}`)
       choices = result.choices
     }
-    for (const finding of result.findings) {
-      const key = findingKey(finding)
-      const existing = distinct.get(key)
-      if (!existing) distinct.set(key, { ...finding, reviewers: [pass.reviewer] })
-      else {
-        if (existing.priority > finding.priority) existing.priority = finding.priority
-        if (!existing.reviewers?.includes(pass.reviewer)) existing.reviewers?.push(pass.reviewer)
-      }
-    }
+    for (const finding of result.findings) findings.push({ ...finding, reviewers: [pass.reviewer] })
   }
   return {
     summary: reports.map(report => `${reviewerName(report)} · ${reviewFocus[report.focus]}：${report.state === 'failed' ? '评审失败' : report.summary}`).join('\n\n'),
-    findings: [...distinct.values()].sort((left, right) => left.priority.localeCompare(right.priority)),
+    findings: findings.sort((left, right) => left.priority.localeCompare(right.priority)),
     question: questions.join('\n'), choices: questions.length === 1 ? choices : [], decisions: [],
   }
 }

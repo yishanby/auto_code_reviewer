@@ -6,6 +6,7 @@ import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/clau
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
 import { reviewPanel } from '../server/review'
 import { completeReview } from '../server/reviewer'
+import { hash } from '../server/system'
 import { answer, project, review, testStore } from './support'
 
 function request(): AssistantRequest {
@@ -52,7 +53,75 @@ test('invalid review prose never starts publication and an English retry preserv
   assert.equal(store.rows('publication').length, 0)
   await run('Duplicate invites', 'Check the address.')
   assert.equal(sent.length, 1)
-  assert.match(sent[0], /^\[ReviewFlow\] Code Review\n\nDuplicate invites\n\n- \*\*P2\*\* `src\/邀请.ts:7` Check the address\.\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
+  assert.match(sent[0], /^\[ReviewFlow\] Code Review\n\nDuplicate invites\n\n\*\*P2\*\* `src\/邀请.ts:7` Check the address\.\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
+})
+
+test('seven findings produce seven threads, only on matching added lines, with no replay on retry', async context => {
+  const store = testStore(context)
+  const item = review(project())
+  const sent: { body: string; location?: { file: string; line: number } }[] = []
+  const client = {
+    async checkHead() { return item.head },
+    async review(_item: typeof item, body: string, location?: { file: string; line: number }) { sent.push({ body, location }) },
+  }
+  const diff = [
+    'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts',
+    '@@ -1,2 +1,3 @@', ' context', '-old', '+new', '+more',
+    '@@ -8 +9 @@', '-old', '+replacement',
+    'diff --git a/b.ts b/b.ts', '--- a/b.ts', '+++ b/b.ts', '@@ -0,0 +1 @@', '+value',
+  ].join('\n')
+  const findings = [1, 2, 3, 9, 10, 1, 2].map((line, index) => ({
+    file: index < 5 ? 'src\\a.ts' : 'b.ts', line, priority: 'P2' as const, text: `Problem ${index}`,
+  }))
+  const run = () => completeReview({ store, item, client, diff, commenting: true, stage() {}, assertCurrent() {}, refresh() {} }, answer({ findings }))
+  findings[6].text = '最后一条'
+  await assert.rejects(run(), /英文/)
+  assert.equal(sent.length, 0)
+  findings[6].text = 'Problem 6'
+  await run()
+  await run()
+  assert.equal(sent.length, 7)
+  assert.deepEqual(sent.map(row => row.location), [undefined, { file: 'src/a.ts', line: 2 }, { file: 'src/a.ts', line: 3 },
+    { file: 'src/a.ts', line: 9 }, undefined, { file: 'b.ts', line: 1 }, undefined])
+  assert.equal(new Set(sent.map(row => row.body.match(/<!-- reviewflow:(\w+) -->/)?.[1])).size, 7)
+  for (const [index, { body }] of sent.entries()) assert.deepEqual(body.match(/Problem \d/g), [`Problem ${index}`])
+})
+
+test('a new HEAD interrupts remaining comments, confirmed posts are skipped and uncertain writes are not replayed', async context => {
+  const store = testStore(context)
+  const item = review(project())
+  let head = item.head
+  let posts = 0
+  let refreshes = 0
+  const client = {
+    async checkHead() { return head },
+    async review() {
+      posts++
+      if (posts === 1) head = 'c'.repeat(40)
+      else throw Error('lost response')
+    },
+  }
+  const findings = ['First issue', 'Second issue'].map(text => ({ file: 'src.ts', line: 1, priority: 'P2' as const, text }))
+  const run = () => completeReview({ store, item, client, commenting: true, stage() {}, assertCurrent() {}, refresh() { refreshes++ } }, answer({ findings }))
+  await assert.rejects(run(), /提交已变化/)
+  assert.equal(posts, 1)
+  assert.equal(refreshes, 1)
+  head = item.head
+  await assert.rejects(run(), /lost response/)
+  await assert.rejects(run(), /没有收到确认/)
+  findings.reverse()
+  await assert.rejects(run(), /已变化/)
+  assert.equal(posts, 2)
+})
+
+test('a legacy summary receipt prevents re-posting the revision as individual comments', async context => {
+  const store = testStore(context)
+  const item = review(project())
+  store.put('publication', { id: hash(`review:${item.id}:${reviewToken(item)}`), state: 'sent' })
+  const client = { async checkHead() { return item.head }, async review() { assert.fail('duplicate post') } }
+  const result = await completeReview({ store, item, client, commenting: true, stage() {}, assertCurrent() {}, refresh() {} },
+    answer({ findings: [{ file: 'src.ts', line: 3, priority: 'P1', text: 'Existing finding' }] }))
+  assert.match(result.note!, /未重复/)
 })
 
 test('Claude Code is tool-free and accepts only a successful structured review', async () => {
@@ -78,7 +147,7 @@ test('Claude Code is tool-free and accepts only a successful structured review',
   await assert.rejects(localClaude({ ...request(), pass, patch: 'x'.repeat(90001) }), /拆分 PR/)
 })
 
-test('parallel review collates results deterministically, retaining provenance and the strongest priority', async () => {
+test('parallel review preserves each finding, its original priority and reviewer in deterministic order', async () => {
   const started: string[] = []
   const progress: ReviewReport[][] = []
   const release = Promise.withResolvers<void>()
@@ -96,10 +165,9 @@ test('parallel review collates results deterministically, retaining provenance a
   assert.equal(progress.length, 4)
   assert.ok(progress[0].every(report => report.state === 'running'))
   assert.ok(progress.at(-1)!.every(report => report.state === 'done'))
-  assert.equal(merged.findings.length, 2)
-  assert.equal(merged.findings[0].priority, 'P1')
-  assert.deepEqual(merged.findings[0].reviewers, ['astra', 'neon'])
-  assert.deepEqual(merged.findings[1].reviewers, ['opus'])
+  assert.deepEqual(merged.findings.map(f => [f.priority, f.reviewers]), [
+    ['P1', ['neon']], ['P2', ['astra']], ['P2', ['astra']], ['P2', ['opus']],
+  ])
   assert.match(merged.summary, /Astra 6.3[\s\S]+Gemini Neon[\s\S]+Opus 5.5/)
 })
 

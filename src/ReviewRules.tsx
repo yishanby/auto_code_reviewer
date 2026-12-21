@@ -83,7 +83,7 @@ function RuleDialog({ sources, rules, busy, change, connect, close, target, edit
         {saved && !editing ? <p>沿用已保存方案：{saved.passes?.map(reviewerName).join('、') || '本机 Codex'}。</p>
           : <ReviewPlan passes={passes} change={setPasses} claude={claude} testModels={testModels} />}
         {invalidPlan && <p className="error" role="alert">{invalidPlan}</p>}
-        <p className="form-note"><LockKeyhole size={15} />{editing ? '下次评审生效。要用于当前版本，可在 PR 详情点「重新评审」。' : '只评审此仓库中该作者尚未评审的开放 PR，以及后续新 PR 和新提交。'}{repo && (repo.canComment ? '有发现时合并为一条评论。' : '评审意见仅保存在本地。')}不会自动批准或合并。</p>
+        <p className="form-note"><LockKeyhole size={15} />{editing ? '下次评审生效。要用于当前版本，可在 PR 详情点「重新评审」。' : '只评审此仓库中该作者尚未评审的开放 PR，以及后续新 PR 和新提交。'}{repo && (repo.canComment ? '每条建议单独发布，不合并不同模型的发现。' : '评审意见仅保存在本地。')}不会自动批准或合并。</p>
       </>}
     </div>
     <div className="form-actions"><button className="btn" onClick={close}>取消</button>

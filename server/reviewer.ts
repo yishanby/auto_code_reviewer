@@ -4,6 +4,7 @@ import type { AssistantOutput } from './codex'
 import type { PlatformClient } from './providers/api'
 import { assertHead, once } from './publish'
 import type { Store } from './store'
+import { hash } from './system'
 
 export function reviewSkipReason(item: WorkItem, settings: Settings) {
   const blocker = reviewBlocker(item)
@@ -22,29 +23,52 @@ export function queueReview(store: Store, item: WorkItem, trial: boolean) {
   store.enqueue(item, 'review', item.reviewRound ? `${token}:${item.reviewRound}` : token, '', !trial)
 }
 
-function reviewBody(output: AssistantOutput) {
-  const count = output.findings.length
-  const summary = output.findings.some(finding => finding.reviewers) ? `${count} review finding${count === 1 ? '' : 's'}` : output.summary
-  // Check only published prose, not file paths or localized panel labels.
-  for (const text of [summary, ...output.findings.map(finding => finding.text)]) {
-    if (!/[A-Za-z]/.test(text) || /(?!\p{Script=Latin})\p{Letter}/u.test(text)) {
-      throw new Error('评审内容不符合英文发布要求，未发送评论。请重新评审。')
+function addedLines(diff: string, targets: Set<string>) {
+  const added = new Set<string>()
+  let file = ''
+  let line = 0
+  for (const row of diff.split(/\r?\n/)) {
+    if (row.startsWith('diff --git ')) { file = ''; line = 0 }
+    else if (!line && row.startsWith('+++ b/')) file = row.slice(6).replace(/\t$/, '')
+    else if (row.startsWith('@@ ')) line = Number(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(row)?.[1] ?? 0)
+    else if (line && (row.startsWith('+') || row.startsWith(' '))) {
+      if (file && row.startsWith('+') && targets.has(`${file}:${line}`)) added.add(`${file}:${line}`)
+      line++
     }
   }
-  return ['[ReviewFlow] Code Review', summary, ...output.findings.map(finding => `- **${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`)].join('\n\n').slice(0, 18000)
+  return added
+}
+
+function reviewComments(output: AssistantOutput, diff: string) {
+  const summary = output.findings.length === 1 && !output.findings[0].reviewers ? output.summary : ''
+  const prose = output.findings.map(finding => finding.text)
+  if (summary) prose.push(summary)
+  if (prose.some(text => !/[A-Za-z]/.test(text) || /(?!\p{Script=Latin})\p{Letter}/u.test(text))) {
+    throw new Error('评审内容不符合英文发布要求，未发送评论。请重新评审。')
+  }
+  const targets = output.findings.map(({ file, line }) => ({ file: file.replaceAll('\\', '/').replace(/^\.\//, ''), line }))
+  const added = addedLines(diff, new Set(targets.map(({ file, line }) => `${file}:${line}`)))
+  return output.findings.map((finding, index) => {
+    const target = targets[index]
+    const location = added.has(`${target.file}:${target.line}`) ? target : undefined
+    const body = ['[ReviewFlow] Code Review', summary, `**${finding.priority}** \`${finding.file}:${finding.line}\` ${finding.text}`].filter(Boolean).join('\n\n').slice(0, 18000)
+    return { body, location }
+  })
 }
 
 interface ReviewContext {
   store: Store
   item: WorkItem
-  client?: Pick<PlatformClient, 'checkHead' | 'review'>
+  client?: Pick<PlatformClient, 'checkHead' | 'review' | 'waitForQuota'>
+  diff?: string
+  signal?: AbortSignal
   commenting: boolean
   stage: (name: string) => void
   assertCurrent: () => void
   refresh: () => void
 }
 
-export async function completeReview({ store, item, client, commenting, stage, assertCurrent, refresh }: ReviewContext,
+export async function completeReview({ store, item, client, commenting, stage, assertCurrent, refresh, diff = '', signal }: ReviewContext,
   result: AssistantOutput, reports?: ReviewReport[]) {
   if (item.kind !== 'review') throw new Error('只能评审他人 PR 或本地变更。')
   const patch = { reviewReports: reports, findings: result.findings }
@@ -53,8 +77,10 @@ export async function completeReview({ store, item, client, commenting, stage, a
     const note = `${failures.map(reviewerName).join('、')} 评审失败，未发布或生成待批准标识。${failures[0].summary}`
     return { state: 'failed' as const, note, patch }
   }
-  if (client) {
-    stage('核对 PR 最新提交')
+  async function verifyHead() {
+    if (!client) return
+    await client.waitForQuota?.(signal)
+    assertCurrent()
     try { await assertHead(client, item) } catch (error) {
       assertCurrent()
       refresh()
@@ -62,14 +88,37 @@ export async function completeReview({ store, item, client, commenting, stage, a
     }
     assertCurrent()
   }
+  if (client) {
+    stage('核对 PR 最新提交')
+    await verifyHead()
+  }
   if (result.question) return { state: 'waiting' as const, patch }
   const summary = [result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n')
   store.message(item.session, 'codex', summary, item.head)
   const token = reviewToken(item)
   if (client && commenting && result.findings.length) {
-    const body = reviewBody(result)
-    await once(store, `review:${item.id}:${token}`, marker => client.review(item, `${body}\n\n${marker}`))
-    assertCurrent()
+    const comments = reviewComments(result, diff)
+    // Keep the old revision receipt so a previously published summary is never replayed as individual threads.
+    const key = `review:${item.id}:${token}`
+    const id = hash(key)
+    const previous = store.get('publication', id)
+    const plan = hash(JSON.stringify(comments))
+    if (previous?.state === 'sent') {
+      return { state: 'done' as const, note: '本版本已有评审评论，未重复发布', patch: { ...patch, reviewed: token, summary: result.summary } }
+    }
+    if (previous && previous.plan !== plan) throw new Error('上次发布结果未确认或评审内容已变化，请先核对平台评论。')
+    for (const [index, { body, location }] of comments.entries()) {
+      const commentKey = `${key}:finding:${index}`
+      if (store.get('publication', hash(commentKey))?.state === 'sent') continue
+      stage(`发布评审建议 ${index + 1}/${comments.length}`)
+      if (index) await verifyHead()
+      await client.waitForQuota?.(signal)
+      assertCurrent()
+      if (!previous && index === 0) store.put('publication', { id, state: 'sending', plan })
+      await once(store, commentKey, marker => client.review(item, `${body}\n\n${marker}`, location))
+      assertCurrent()
+    }
+    store.put('publication', { id, state: 'sent' })
   }
   const note = result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings'
   return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary } }

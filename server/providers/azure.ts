@@ -87,6 +87,16 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
   const path = (number: number) => `${prRoot}/${number}`
   const request = (endpoint: string, body?: unknown) => api(`${endpoint}${endpoint.includes('?') ? '&' : '?'}api-version=7.1`, body)
 
+  // Successful ADO reads and writes can both request a delay before the next call.
+  async function waitForAzureQuota(signal?: AbortSignal) {
+    let remaining = azureCooldown(project)
+    while (remaining > 0) {
+      await delay(Math.min(remaining, 300000), undefined, { signal })
+      remaining = azureCooldown(project)
+    }
+    signal?.throwIfAborted()
+  }
+
   async function getTasks(result: Project) {
     const sql = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Task' AND [System.AssignedTo] = @Me AND [System.State] NOT IN ('Done', 'Closed', 'Removed', 'Resolved') ORDER BY [System.ChangedDate] DESC`
     const query = z.object({ workItems: z.array(z.object({ id: z.number().int() })) }).parse(await request(`${projectPath}/_apis/wit/wiql`, { query: sql }))
@@ -206,16 +216,9 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       }
       return { description: fresh.description, comments: fresh.comments, checks: fresh.checks, updated: fresh.updated }
     },
+    waitForQuota: waitForAzureQuota,
     async sync(_project, _settings, tracked, signal) {
-      // A successful ADO response may request a delay. Resume this read instead of restarting pagination.
-      const waitForQuota = async () => {
-        let remaining = azureCooldown(project)
-        while (remaining > 0) {
-          await delay(Math.min(remaining, 300000), undefined, { signal })
-          remaining = azureCooldown(project)
-        }
-        signal?.throwIfAborted()
-      }
+      const waitForQuota = () => waitForAzureQuota(signal)
       await waitForQuota()
       const [metadata, connection] = await Promise.all([
         request(root), api(`/${organization}/_apis/connectionData?connectOptions=1&api-version=7.1-preview.1`),
@@ -268,8 +271,10 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       if (branch(detail.targetRefName) !== item.target) throw new Error('PR 目标分支已经变化。')
       return detail.lastMergeSourceCommit?.commitId ?? ''
     },
-    async review(item, body) {
-      await request(`${path(item.number)}/threads`, { comments: [{ parentCommentId: 0, content: body, commentType: 1 }], status: 1 })
+    async review(item, body, location) {
+      const position = location && { line: location.line, offset: 1 }
+      const threadContext = location && { filePath: `/${location.file}`, rightFileStart: position, rightFileEnd: position }
+      await request(`${path(item.number)}/threads`, { comments: [{ parentCommentId: 0, content: body, commentType: 1 }], status: 1, threadContext })
     },
     async reply(item, comment, body) {
       await request(`${path(item.number)}/threads/${encodeURIComponent(comment.thread)}/comments`, { content: body, parentCommentId: Number(comment.id.split(':')[1]), commentType: 1 })

@@ -13,7 +13,7 @@ interface Tables {
   session: { id: string; thread: string; project: string; writable: boolean; alternate?: string }
   conversation: ConversationLink
   claim: { id: string; machine: string; revision: string; thread: string }
-  publication: { id: string; state: 'sending' | 'sent'; result?: string }
+  publication: { id: string; state: 'sending' | 'sent'; result?: string; plan?: string }
   config: Settings & { autoReview?: boolean; authors?: string[] }
 }
 

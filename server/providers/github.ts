@@ -260,7 +260,11 @@ export function github(project: Project, settings: Settings, api: Transport = tr
       if (item.kind === 'mine' && remote.user && remote.user.login.toLowerCase() !== item.author.toLowerCase()) throw new Error('PR 作者已变化。')
       return remote.head.sha
     },
-    async review(item, body) {
+    async review(item, body, location) {
+      if (location) {
+        await api(`${root}/pulls/${item.number}/comments`, { body, commit_id: item.head, path: location.file, line: location.line, side: 'RIGHT' })
+        return
+      }
       await api(`${root}/pulls/${item.number}/reviews`, { body, event: 'COMMENT', commit_id: item.head })
     },
     async reply(item, comment, body) {

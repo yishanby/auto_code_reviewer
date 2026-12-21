@@ -1,4 +1,4 @@
-import type { Comment, Project, Settings, WorkItem } from '../../shared/model'
+import type { Comment, Finding, Project, Settings, WorkItem } from '../../shared/model'
 import { authorization, identity } from '../auth'
 import { githubAccountRef } from '../githubAccounts'
 import { clean, InputError, run } from '../system'
@@ -18,7 +18,8 @@ export interface PlatformClient {
   sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>, signal?: AbortSignal) => Promise<Feed>
   reviewDetails?: (item: WorkItem) => Promise<Pick<WorkItem, 'description' | 'comments' | 'checks' | 'updated'>>
   checkHead: (item: WorkItem) => Promise<string>
-  review: (item: WorkItem, body: string) => Promise<void>
+  waitForQuota?: (signal?: AbortSignal) => Promise<void>
+  review: (item: WorkItem, body: string, location?: Pick<Finding, 'file' | 'line'>) => Promise<void>
   reply: (item: WorkItem, comment: Comment, body: string) => Promise<void>
   createPr: (task: WorkItem, branch: string, base: string, body: string) => Promise<{ number: number; url: string }>
 }

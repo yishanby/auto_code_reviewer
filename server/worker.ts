@@ -376,7 +376,7 @@ export class Worker {
         const result = await ask('review', false, job.input)
         assertCurrent()
         const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined
-        const outcome = await completeReview({ store: this.store, item, client, commenting, stage, assertCurrent, refresh: this.refresh }, result, reports)
+        const outcome = await completeReview({ store: this.store, item, client, commenting, stage, assertCurrent, refresh: this.refresh, diff: patch, signal }, result, reports)
         assertCurrent()
         if (outcome.state === 'waiting') return wait(result, outcome.patch)
         return this.finish(job, outcome.state, outcome.note, { ...stats, ...outcome.patch })
