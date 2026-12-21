@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { Project, Settings, WorkItem } from '../shared/model'
+import { allowsWorkflow, type Project, type Settings, type WorkItem } from '../shared/model'
 import type { Conversations } from './conversations'
 import { transport, type Transport } from './providers/api'
 import type { Store } from './store'
@@ -111,7 +111,7 @@ export class Ownership {
     const owner = snapshot.data.owners[item.number]
     const state = !owner ? 'unclaimed' : owner.machine === machine ? 'local' : 'other'
     const linked = link?.machine === machine && link.item === id && link.project === project.id && link.branch === item.source
-    const version = hash(JSON.stringify([snapshot.head, ref, machine, id, item.head, item.source, item.target, item.closed, link?.thread, project.identity, project.mode]))
+    const version = hash(JSON.stringify([snapshot.head, ref, machine, id, item.head, item.source, item.target, item.closed, link?.thread, project.identity, project.mode, allowsWorkflow(project, 'mine')]))
     return { item: id, ref, machine, owner: owner?.machine, state, linked, version,
       claimedHere: state === 'local' && this.store.localClaim(item)?.revision === owner.revision }
   }
@@ -120,7 +120,7 @@ export class Ownership {
     if (input.operation === 'machine') return { machine: this.store.machineId }
     if (input.operation === 'enable') {
       const project = this.store.get('project', input.project)
-      if (!project?.enabled || project.platform !== 'azure' || !project.remoteId || !project.viewer || project.slug !== input.repository) {
+      if (!project?.enabled || !allowsWorkflow(project, 'mine') || project.platform !== 'azure' || !project.remoteId || !project.viewer || project.slug !== input.repository) {
         throw new InputError('请核对已同步的 Azure DevOps 仓库和账号。')
       }
       if (project.ownership && project.ownership.alias !== input.alias) throw new InputError('已配置其他归属分支，不能切换。', 409)
@@ -140,6 +140,9 @@ export class Ownership {
       return { project: next.id, ref, machine }
     }
     const { item, project } = this.target(input.item)
+    if (!allowsWorkflow(project, 'mine') && !['status', 'release', 'transfer'].includes(input.operation)) {
+      throw new InputError('请先开启「管理我的 PR」。', 409)
+    }
     if (input.operation === 'sessions') {
       const candidates = await this.conversations.candidates(item.id)
       return { item: item.id, head: item.head, candidates: candidates.map(({ thread, branch, busy, updated }) => ({ thread, branch, busy, updated })) }
@@ -192,6 +195,7 @@ export class Ownership {
 
   async verify(item: WorkItem, revision: string | undefined) {
     const { project } = this.target(item.id)
+    if (!allowsWorkflow(project, 'mine')) throw new InputError('此仓库已停用「管理我的 PR」。', 409)
     const claim = this.store.localClaim(item)
     if (!claim || !revision || revision !== claim.revision || this.changing.has(item.id)) throw new InputError('未持有当前本机会话的 PR 归属。', 409)
     const snapshot = await this.read(project, this.apiFor(project, this.store.settings))

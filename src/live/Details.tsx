@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { activeReviewRule, buildStatus, canComment, canEdit, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
+import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
 import { reviewers, reviewerName, reviewFocus } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
@@ -99,6 +99,7 @@ function Chat({ item }: { item: WorkItem }) {
   const end = useRef<HTMLDivElement>(null)
   const last = data.messages.at(-1)?.id
   const canSuggest = current.kind === 'review' || canEdit(project?.mode) && !current.fork
+  const canPost = current.kind === 'review' ? canReviewComment(project) : canComment(project?.mode)
   const needsAnswer = !!current.question && !!current.project
   const recipients = (needsAnswer || intent === 'suggest') && activeReviewRule(current, data.settings)?.passes
   useEffect(() => {
@@ -148,7 +149,7 @@ function Chat({ item }: { item: WorkItem }) {
         onChange={event => { setText(event.target.value); sessionStorage.setItem(storageKey, event.target.value) }} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
         }} /><button className="btn primary send" aria-label="发送给 Codex" disabled={busy || !text.trim()}><ArrowUp size={17} /></button></div>
-      <span>{needsAnswer || intent === 'suggest' ? canComment(project?.mode) ? '此仓库已授权发布评论' : '不向远端发布' : '只读询问'} · Enter 发送，Shift + Enter 换行</span>
+      <span>{needsAnswer || intent === 'suggest' ? canPost ? '此仓库已授权发布评论' : '不向远端发布' : '只读询问'} · Enter 发送，Shift + Enter 换行</span>
     </form>}
   </>
 }
@@ -304,7 +305,7 @@ export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; app
   return <Dialog drawer title={<><SourceIcon platform={item.platform} /><span>{label(item)}</span></>} actions={<OriginalLink item={item} full />} close={() => show(null)} className="details live-detail">
     <div className="detail-head"><div className="title-with-state"><h2>{item.title}</h2><Pill item={item} /></div>
       <div className="detail-meta"><strong title={title}>{title}</strong>{item.source && <span className="branch"><GitBranch size={14} />{item.source}<ArrowRight size={13} />{item.target}</span>}</div>
-      <div className="identity-hint"><LockKeyhole size={13} />{item.kind === 'review' ? canComment(project?.mode) ? '只读评审 · 发布建议' : '只读评审' : project ? modeName[project.mode] : '未分配工作树'}{item.head && ` · ${item.head.slice(0, 10)}`}{item.files != null && ` · ${item.files} 个文件`}<ConversationButton item={item} /></div>
+      <div className="identity-hint"><LockKeyhole size={13} />{item.kind === 'review' ? canReviewComment(project) ? '只读评审 · 发布建议' : '只读评审' : project ? modeName[project.mode] : '未分配工作树'}{item.head && ` · ${item.head.slice(0, 10)}`}{item.files != null && ` · ${item.files} 个文件`}<ConversationButton item={item} /></div>
     </div>
     <div className="detail-tabs" role="group" aria-label="工作项详情">{panels.map(({ id, name, icon: Icon }) => <button key={id} aria-pressed={tab === id} className={`${tab === id ? 'active' : ''} ${id === 'checks' && buildStatus(item.checks) === 'failed' ? 'failed' : ''}`} onClick={() => open(item, id as Tab)}><Icon size={14} />{name}</button>)}</div>
     <AccessNote item={item} />

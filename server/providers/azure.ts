@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { azureCooldown, date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { hash, InputError, messageOf } from '../system'
 
@@ -241,6 +241,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       }
 
       for (const item of active.values()) {
+        if (!allowsWorkflow(result, item.kind)) continue
         if (item.kind === 'review' && (settings.onlyAutoReviews || active.size > 600 && !autoReviews(item, settings) && !tracked?.has(item.id))) {
           prs.push({ ...item, detailsDeferred: true })
           continue

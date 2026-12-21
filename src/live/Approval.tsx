@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, UserRoundCheck } from 'lucide-react'
-import { batchApprovalBlocker, buildStatus, canComment, currentReview, needsApproval, platformName, type ApprovalPrompt, type WorkItem } from '../../shared/model'
+import { batchApprovalBlocker, buildStatus, canReviewComment, currentReview, needsApproval, platformName, type ApprovalPrompt, type WorkItem } from '../../shared/model'
 import { ApprovalBadge } from '../ApprovalBadge'
 import { BuildState, Dialog } from '../ui'
 import { Pill } from './Common'
@@ -155,7 +155,7 @@ export function ManualVote({ item, approval }: { item: WorkItem; approval?: Appr
   if (!project || item.platform === 'local' || item.kind !== 'review' || item.closed || item.draft) return null
   if (item.myApproval === 'approved') return <div className="human-vote approved"><Check size={16} />Approved · 当前账号已批准</div>
   if (!currentReview(item)) return <div className="info-strip"><UserRoundCheck size={16} />当前版本尚未完成评审，不能在此批准。</div>
-  const sourceOnly = !canComment(project.mode) || !project.enabled
+  const sourceOnly = !canReviewComment(project) || !project.enabled
   const valid = confirmation && confirmation.item === item.id && confirmation.head === item.head && confirmation.job === item.lastJob && time < confirmation.expires
   const check = buildStatus(item.checks)
   async function prepare() {

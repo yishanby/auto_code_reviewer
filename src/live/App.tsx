@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Bell, Bot, Check, ChevronDown, CircleAlert, ClipboardPlus, FolderGit2, History, LayoutGrid, Menu, MonitorCheck, RefreshCw, Workflow, X } from 'lucide-react'
-import { canComment, needsApproval, type ApprovalPrompt, type Snapshot, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, canReviewComment, needsApproval, type ApprovalPrompt, type Snapshot, type WorkItem } from '../../shared/model'
 import { Popup } from '../ui'
 import { active, activeItem, errorMessage, LiveContext, request, useLive, type Overlay, type Page, type Scope, type Tab } from './client'
 import { Dashboard } from './Dashboard'
@@ -164,12 +164,14 @@ export default function LiveApp() {
     {offline ? <><p>无法连接本地服务。请在项目目录运行 <code>npm run dev</code>。</p><button className="btn" onClick={refresh}><RefreshCw size={15} />重连</button><a className="link" href="?demo=1">查看独立演示版</a></> : <p>正在连接本地服务…</p>}
   </div>
   const visible = data.items.filter(entry => activeItem(data, entry))
-  const scope = choice ?? (data.settings.onlyAutoReviews ? 'review' : visible.some(entry => entry.kind === 'mine') ? 'mine' : visible.some(entry => entry.kind === 'review') ? 'review' : visible.length ? 'tasks' : 'mine')
+  const hasReview = data.projects.some(repo => repo.enabled && allowsWorkflow(repo, 'review'))
+  const scope = choice ?? (data.settings.onlyAutoReviews && hasReview ? 'review' : visible.some(entry => entry.kind === 'mine') ? 'mine' :
+    visible.some(entry => entry.kind === 'review') ? 'review' : visible.length ? 'tasks' : hasReview ? 'review' : 'mine')
   const open = (target: WorkItem, tab = initialTab(target)) => show({ kind: 'details', id: target.id, tab })
   async function previewApproval(target: WorkItem) {
     if (!needsApproval(target) || pending.current) return
     const project = data?.projects.find(entry => entry.id === target.project)
-    if (!project?.enabled || !canComment(project.mode)) return open(target, 'approval')
+    if (!project?.enabled || !canReviewComment(project)) return open(target, 'approval')
     const preview = { kind: 'details', id: target.id, tab: 'approval', approval: 'checking' } as const
     show(preview)
     const approval = await post<ApprovalPrompt>('approval/prepare', { item: target.id, head: target.head })

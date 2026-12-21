@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { relative } from 'node:path'
 import { createInterface } from 'node:readline'
 import { z } from 'zod'
-import type { ConversationLink, LocalConversation, Project, WorkItem } from '../shared/model'
+import { allowsWorkflow, type ConversationLink, type LocalConversation, type Project, type WorkItem } from '../shared/model'
 import { codexProgram } from './codex'
 import { git, matchOrigin } from './git'
 import type { Store } from './store'
@@ -83,7 +83,7 @@ export class Conversations {
   private target(id: string) {
     const item = this.store.get('item', id)
     const project = item && this.store.get('project', item.project)
-    if (!item || item.closed || item.kind !== 'mine' || item.platform === 'local' || item.fork || !project?.enabled || project.platform !== item.platform) {
+    if (!item || item.closed || item.kind !== 'mine' || item.platform === 'local' || item.fork || !project?.enabled || !allowsWorkflow(project, 'mine') || project.platform !== item.platform) {
       throw new InputError('只能为已启用仓库中自己创建的同仓库开放 PR 关联会话。')
     }
     return { item, project }

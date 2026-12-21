@@ -56,6 +56,18 @@ test('No findings is a completed review result, not approval, and another review
 
 for (const azure of [false, true]) {
   const platform = azure ? 'Azure DevOps' : 'GitHub'
+  test(`${platform}: review permissions are independent of maintenance and rechecked after preview`, async context => {
+    const { manual, input, tracker, store, item, repo } = sample(context, azure)
+    store.put('project', { ...repo, mode: 'publish', reviewMode: 'review' })
+    await assert.rejects(manual.prepare(input), /未授权/)
+    const reviewOnly = { ...repo, mode: 'review', reviewMode: 'comment', manageEnabled: false } as const
+    store.put('project', reviewOnly)
+    const preview = await manual.prepare({ ...input, batchJob: item.lastJob })
+    store.put('project', { ...repo, reviewEnabled: false })
+    await assert.rejects(manual.confirm({ ...input, ticket: preview.ticket }), /未授权/)
+    assert.equal(tracker.writes.length, 0)
+  })
+
   test(`${platform}: batch preview never votes; a stale selection cannot block or approve another item`, async context => {
     const { manual, input, tracker, store, item } = sample(context, azure)
     const second = { ...item, id: 'second', number: 20, session: 'second', lastJob: 'review-2' }

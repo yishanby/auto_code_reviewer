@@ -1,4 +1,4 @@
-import { isWork, label, type Checkout, type Project, type WorkItem } from '../shared/model'
+import { allowsWorkflow, isWork, label, type Checkout, type Project, type WorkItem } from '../shared/model'
 import { gitAuth, remoteUrl } from './auth'
 import { changedFiles, changesDigest, git, inspectTree, refName, remoteHead, revision } from './git'
 import { Store } from './store'
@@ -23,7 +23,7 @@ export async function assertHead(client: Pick<PlatformClient, 'checkHead'>, item
 export function allowedBranch(project: Project, item: WorkItem, branch: string) {
   const safe = refName(branch)
   const protectedNames = ['head', 'main', 'master', 'develop', 'production', project.branch, item.target].filter(Boolean).map(entry => entry!.toLowerCase())
-  return project.platform !== 'local' && project.mode === 'publish' && project.test !== 'none' && !item.fork &&
+  return allowsWorkflow(project, item.kind) && project.platform !== 'local' && project.mode === 'publish' && project.test !== 'none' && !item.fork &&
     item.kind !== 'review' && !protectedNames.includes(safe.toLowerCase()) && !item.draft && !item.closed &&
     (isWork(item) ? (item.linkedBranch === safe || safe.startsWith('codex/reviewflow-')) : item.source === safe)
 }

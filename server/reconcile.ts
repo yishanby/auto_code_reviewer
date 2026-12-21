@@ -1,4 +1,4 @@
-import { canEdit, isWork, label, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canEdit, isWork, label, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
 import { queueMaintenance } from './ownPr'
 import { queueReview, reviewSkipReason } from './reviewer'
 import type { Feed } from './providers/api'
@@ -24,6 +24,7 @@ function cancelPending(store: Store, id: string, reason: string) {
 }
 
 export function ingestPr(store: Store, remote: WorkItem, project: Project) {
+  if (!allowsWorkflow(project, remote.kind)) return
   const previous = store.get('item', remote.id)
   const changed = !previous || reviewToken(previous) !== reviewToken(remote) || previous.kind !== remote.kind
   const item: WorkItem = {
@@ -112,7 +113,7 @@ export function ingestTask(store: Store, remote: WorkItem) {
   const linkedRepo = projectsByGuid.length === 1 ? projectsByGuid[0] : undefined
   const associatedId = remote.linked || (linkedRepo && remote.linkedNumber ? `${linkedRepo.id}:pr:${remote.linkedNumber}` : '')
   const pr = associatedId ? store.get('item', associatedId) : undefined
-  if (pr && pr.kind === 'mine' && !pr.closed && !pr.fork) return linkExisting(store, task, pr)
+  if (pr && pr.kind === 'mine' && !pr.closed && !pr.fork && projects.some(repo => repo.id === pr.project && allowsWorkflow(repo, 'mine'))) return linkExisting(store, task, pr)
   const route = remote.area ? store.settings.routes[remote.area] : undefined
   const mapped = projects.find(project => project.id === route)
   const issueRepo = remote.kind === 'issue' ? projects.find(project => project.id === remote.origin) : undefined
@@ -134,6 +135,7 @@ export function assign(store: Store, id: string, projectId: string, remember: bo
   if (!task || !isWork(task) || task.project || task.closed || task.state !== 'waiting') throw new InputError('此任务不再等待指定仓库。', 409)
   if (!project?.enabled) throw new InputError('请选择已连接的仓库。')
   const pr = link ? store.get('item', link) : undefined
+  if (link && !allowsWorkflow(project, 'mine')) throw new InputError('此仓库未开启「管理我的 PR」。')
   if (link && (!pr || pr.project !== projectId)) throw new InputError('选中的 PR 不属于目标仓库。')
   if (!pr && !canEdit(project.mode)) throw new InputError('请选择已允许本地修改的仓库。')
   store.transaction(() => {
@@ -159,7 +161,7 @@ export function reconcile(store: Store, feeds: Feed[]) {
     for (const feed of feeds) {
       for (const task of feed.tasks) ingestTask(store, task)
       for (const item of store.rows('item')) {
-        if (item.origin !== feed.project.id || item.closed || seen.has(item.id) || (isWork(item) && !feed.tasksRead)) continue
+        if (item.origin !== feed.project.id || item.closed || seen.has(item.id) || !allowsWorkflow(feed.project, item.kind) || (isWork(item) && !feed.tasksRead)) continue
         const reason = isWork(item) ? '工作项已完成或不再分配给我' : 'PR 已关闭或合并'
         cancelPending(store, item.id, reason)
         store.put('item', { ...item, closed: true, state: 'closed', question: undefined, note: reason })

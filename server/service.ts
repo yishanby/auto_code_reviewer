@@ -2,7 +2,7 @@ import { basename, relative } from 'node:path'
 import { z } from 'zod'
 import { repositorySlug } from '../shared/repository'
 import { planIssue, reviewers, reviewFocus } from '../shared/review'
-import { autoReviews, canEdit, isWork, manualReviewReason, recentReviewActivity, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type Settings, type WorkItem } from '../shared/model'
+import { allowsWorkflow, autoReviews, canEdit, canReviewComment, isWork, manualReviewReason, recentReviewActivity, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type Settings, type WorkItem } from '../shared/model'
 import { codexProgram, type Assistant } from './codex'
 import { claudeProgram } from './claude'
 import { checkReviewModels, localAssistant } from './review'
@@ -46,6 +46,7 @@ const settingsSchema = z.object({
 const projectSchema = z.object({
   id: z.string().optional(), platform: z.enum(['local', 'github', 'azure']), slug: z.string().trim().max(2048),
   path: z.string().trim().max(900).default(''), identity: z.union([z.literal(''), ghRef, adoRef, z.string().regex(githubAccountRef)]).default(''),
+  reviewEnabled: z.boolean().optional(), manageEnabled: z.boolean().optional(), reviewMode: z.enum(['review', 'comment']).optional(),
   mode: z.enum(['review', 'comment', 'edit', 'publish']).default('review'), test: z.enum(['none', 'npm', 'node', 'dotnet', 'pytest']).default('none'),
   enabled: z.boolean().default(true), base: short.default('HEAD~1'), head: short.default('HEAD'), user: short.default(''),
   confirm: short.optional(),
@@ -161,7 +162,7 @@ export class Service {
         } else {
           const client = this.factory(project, settings)
           const feed = await client.sync(project, settings, tracked, this.shutdown.signal)
-          if (settings.onlyAutoReviews) await this.loadReviewActivity(feed, client, settings)
+          if (settings.onlyAutoReviews && allowsWorkflow(project, 'review')) await this.loadReviewActivity(feed, client, settings)
           feeds.push(feed)
         }
       } catch (error) {
@@ -215,7 +216,8 @@ export class Service {
       passes: reviewPasses.unwrap(), confirm: z.literal(true),
     }).parse(value)
     const repo = this.store.get('project', input.project)
-    if (!repo?.enabled || repo.platform !== 'azure' || !repo.viewer || !repo.account || repo.slug !== input.repository || repo.mode !== input.mode) {
+    if (!repo?.enabled || !allowsWorkflow(repo, 'review') || repo.platform !== 'azure' || !repo.viewer || !repo.account ||
+      repo.slug !== input.repository || (repo.reviewMode ?? repo.mode) !== input.mode) {
       throw new InputError('请核对已同步的 Azure DevOps 仓库、身份及评论权限。', 409)
     }
     const settings = this.store.settings
@@ -231,7 +233,8 @@ export class Service {
       reviewRules.push({ project: repo.id, author, account, enabled: true, passes: input.passes })
     }
     const latest = this.store.get('project', repo.id)
-    if (this.stopped || !latest?.enabled || latest.mode !== repo.mode || latest.slug !== repo.slug || latest.remoteId !== repo.remoteId ||
+    if (this.stopped || !latest?.enabled || !allowsWorkflow(latest, 'review') || latest.reviewMode !== repo.reviewMode ||
+      latest.mode !== repo.mode || latest.slug !== repo.slug || latest.remoteId !== repo.remoteId ||
       latest.identity !== repo.identity || latest.viewer !== repo.viewer || latest.account !== repo.account || latest.user !== repo.user ||
       JSON.stringify(this.store.settings) !== JSON.stringify(settings)) throw new InputError('仓库或规则已变化，请重新核对。', 409)
     this.store.put('config', { ...settings, reviewRules })
@@ -242,11 +245,14 @@ export class Service {
   reviewRule(value: unknown) {
     const { project, author, action, passes } = ruleTarget.extend({ action: z.enum(['enable', 'disable', 'delete', 'configure']), passes: reviewPasses }).parse(value)
     const settings = this.store.settings
+    const repo = this.store.get('project', project)
+    if ((action === 'enable' || action === 'configure') && repo && !allowsWorkflow(repo, 'review')) {
+      throw new InputError('请先在仓库设置开启「评审他人的 PR」。', 409)
+    }
     if (action === 'configure' && !settings.reviewRules.some(rule => rule.project === project && rule.author === author)) throw new InputError('该评审规则已删除。', 409)
     const reviewRules = updateReviewRules(settings.reviewRules, project, author, action, passes)
     if (reviewRules === settings.reviewRules) return
     if (action === 'enable') {
-      const repo = this.store.get('project', project)
       if (!repo?.enabled || repo.platform === 'local') throw new InputError('请选择已启用的远端仓库。')
       const verified = repo.platform === 'azure' && settings.reviewRules.some(rule => rule.project === project && rule.author === author && rule.account)
       if (!verified && !this.store.rows('item').some(item => item.project === project && item.platform === repo.platform && reviewAuthorKey(item) === author)) {
@@ -291,6 +297,7 @@ export class Service {
     if (requested && !current) throw new InputError('仓库不存在。', 404)
     if (input.path) input.path = localPath(input.path, true)
     if (input.platform === 'local') {
+      if (input.reviewEnabled !== undefined || input.manageEnabled !== undefined || input.reviewMode !== undefined) throw new InputError('本地 Git 不支持远端 PR 用途设置。')
       input.slug ||= basename(input.path)
       if (!input.path || input.slug.length > 240 || /[\\/\0]/.test(input.slug)) throw new InputError('请指定本地 Git 根目录。')
       if (input.mode === 'publish' || input.mode === 'comment') throw new InputError('本地仓库不能自动发布。')
@@ -300,11 +307,12 @@ export class Service {
     const id = hash(input.platform + ':' + (input.platform === 'local' ? input.path : input.slug).toLowerCase()).slice(0, 20)
     if (current && current.id !== id) throw new InputError('不能更换已有项目的仓库标识，请单独添加。')
     if (!current && this.store.get('project', id)) throw new InputError('该仓库已经添加。', 409)
-    if (input.mode !== 'review' && confirm !== input.slug) throw new InputError('请填写仓库标识，确认此项目的自动化权限。')
+    const project: Project = { ...current, ...input, id, sample: current?.sample || sample, syncError: undefined }
+    if (!allowsWorkflow(project, 'review') && !allowsWorkflow(project, 'mine')) throw new InputError('请至少选择一种 PR 用途，或暂停整个仓库。')
+    if ((input.mode !== 'review' || canReviewComment(project)) && confirm !== input.slug) throw new InputError('请填写仓库标识，确认此项目的自动化权限。')
     if (!canEdit(input.mode) && input.test !== 'none') throw new InputError('只读评审不运行仓库提供的测试命令。')
     if (input.mode === 'publish' && input.test === 'none') throw new InputError('自动发布必须先配置项目测试。')
     if (input.path && this.store.rows('project').some(other => other.id !== id && other.path && !relative(other.path, input.path))) throw new InputError('此路径已绑定到另一个项目。')
-    const project: Project = { ...current, ...input, id, sample: current?.sample || sample, syncError: undefined }
     const changedIdentity = current?.identity !== project.identity
     if (project.platform === 'github' && changedIdentity) {
       project.viewer = undefined
@@ -326,8 +334,13 @@ export class Service {
         }
       }
     }
-    if (current && this.store.rows('run').some(job => ['running', 'queued'].includes(job.state) && this.store.get('item', job.item)?.project === id)) throw new InputError('此仓库有未完成作业。可先暂停仓库，再修改权限。', 409)
+    if (JSON.stringify(this.store.get('project', id)) !== JSON.stringify(current)) throw new InputError('仓库配置或同步状态已变化，请刷新后重试。', 409)
+    const scopeOnly = current && (['path', 'identity', 'mode', 'test', 'enabled', 'base', 'head', 'user', 'slug'] as const)
+      .every(key => project[key] === current[key]) && (!allowsWorkflow(project, 'review') || !allowsWorkflow(current, 'review') ||
+        canReviewComment(current) === canReviewComment(project))
+    if (current && !scopeOnly && this.store.rows('run').some(job => ['running', 'queued'].includes(job.state) && this.store.get('item', job.item)?.project === id)) throw new InputError('此仓库有未完成作业。可先暂停仓库，再修改权限。', 409)
     this.store.put('project', project)
+    if (current) this.worker.enforceWorkflows(project)
     this.sync()
     return project
   }
@@ -372,6 +385,7 @@ export class Service {
     if (!item.project) throw new InputError('请先确认任务的目标仓库。')
     const project = this.store.get('project', item.project)
     if (!project?.enabled) throw new InputError('目标仓库已停用。')
+    if (!allowsWorkflow(project, item.kind)) throw new InputError('此仓库未开启对应的 PR 用途。', 409)
     if (project.ownership && item.kind === 'mine' && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
     if (data.intent === 'answer' && !item.question) throw new InputError('这个问题已经处理，请刷新。', 409)
     const kind = data.intent === 'ask' ? 'chat' : data.intent === 'answer' ? 'answer' : item.kind === 'review' ? 'review' : 'edit'
@@ -391,8 +405,9 @@ export class Service {
   recheck(value: unknown) {
     const data = z.object({ item: short, head: short, comment: short, updated: z.number(), nonce: z.string().uuid() }).strict().parse(value)
     const item = this.store.get('item', data.item)
-    if (!item || item.kind !== 'mine' || item.closed || !this.store.get('project', item.project)?.enabled) throw new InputError('只能复核自己开放 PR 的评论。')
-    if (this.store.get('project', item.project)?.ownership && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
+    const project = item && this.store.get('project', item.project)
+    if (!item || item.kind !== 'mine' || item.closed || !project?.enabled || !allowsWorkflow(project, 'mine')) throw new InputError('只能复核已开启管理的自有开放 PR 评论。')
+    if (project.ownership && !this.store.localClaim(item)) throw new InputError('请先关联本机开发会话并认领此 PR。', 409)
     if (item.question || ['running', 'queued'].includes(item.state)) throw new InputError('请先完成当前 PR 的处理。', 409)
     const comment = item.comments.find(entry => entry.id === data.comment)
     const version = discussionToken(item, data.comment)

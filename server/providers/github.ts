@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { Build, Check, Comment, Project, Settings, WorkItem } from '../../shared/model'
+import { allowsWorkflow, type Build, type Check, type Comment, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { InputError, messageOf } from '../system'
 import { identity } from '../auth'
@@ -186,7 +186,7 @@ export function github(project: Project, settings: Settings, api: Transport = tr
         result = { ...result, account: current, viewer: response.viewer.login, branch: repository.defaultBranchRef?.name, remoteId: repository.id }
         for (const entry of repository.pullRequests.nodes) {
           const pr = adapt(result, entry, current)
-          prs.push(pr)
+          if (allowsWorkflow(result, pr.kind)) prs.push(pr)
           if (pr.kind === 'mine' && !pr.fork) for (const issue of entry.closingIssuesReferences?.nodes ?? []) {
             if (issue.repository.nameWithOwner.toLowerCase() === project.slug.toLowerCase()) links.set(issue.number, [...(links.get(issue.number) ?? []), pr.id])
           }

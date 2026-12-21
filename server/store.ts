@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { Checkout, ConversationLink, Diagnostics, JobKind, Message, Project, Settings, Snapshot, TaskRun, WorkItem } from '../shared/model'
+import { allowsWorkflow, type Checkout, type ConversationLink, type Diagnostics, type JobKind, type Message, type Project, type Settings, type Snapshot, type TaskRun, type WorkItem } from '../shared/model'
 import { clean, defaultRoot, hash, privateDirectory, randomId } from './system'
 
 interface Tables {
@@ -172,8 +172,14 @@ export class Store {
 
   snapshot(diagnostics: Diagnostics): Snapshot {
     const jobs = this.rows('run').reverse().map(job => ({ ...job, input: '' }))
+    const projects = this.rows('project')
+    const byId = new Map(projects.map(project => [project.id, project]))
+    const items = this.rows('item').filter(item => {
+      const project = byId.get(item.project)
+      return !project || allowsWorkflow(project, item.kind)
+    })
     return {
-      version: this.version, settings: this.settings, projects: this.rows('project'), items: this.rows('item'),
+      version: this.version, settings: this.settings, projects, items,
       jobs: jobs.filter((job, index) => index < 120 || ['running', 'queued'].includes(job.state)),
       messages: this.messages(undefined, 300), trees: this.rows('tree'), conversations: this.rows('conversation'), diagnostics,
     }

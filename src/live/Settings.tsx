@@ -3,7 +3,7 @@ import {
   ChevronRight, CircleAlert, ClipboardList, FolderGit2, GitBranch, GitPullRequest, KeyRound,
   LoaderCircle, LockKeyhole, Pencil, Plus, RefreshCw, Save, Settings2, Trash2,
 } from 'lucide-react'
-import { canEdit, checkNames, label, modeName, platformName, type Checkout, type GitHubAccounts, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, canComment, canEdit, canReviewComment, checkNames, label, modeName, platformName, type Checkout, type GitHubAccounts, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { repositorySlug } from '../../shared/repository'
 import { Dialog, Empty, Select, Toggle } from '../ui'
@@ -58,10 +58,19 @@ export function Credentials() {
 
 const blank: ProjectInput = { platform: 'github', slug: '', path: '', mode: 'review', test: 'none', head: 'HEAD', base: 'HEAD~1', enabled: true, identity: '', user: '' }
 
+function newProject(platform: Platform): ProjectInput {
+  return platform === 'local' ? { ...blank, platform } :
+    { ...blank, platform, reviewEnabled: true, manageEnabled: false, reviewMode: 'review' }
+}
+
 function projectValues(project?: Project): ProjectInput {
-  if (!project) return blank
+  if (!project) return newProject('github')
   const { platform, slug, path, mode, test, head, base, enabled, identity, user } = project
-  return { platform, slug, path, mode, test, head, base, enabled, identity, user }
+  const fields = { platform, slug, path, mode, test, head, base, enabled, identity, user }
+  return platform === 'local' ? fields : {
+    ...fields, reviewEnabled: allowsWorkflow(project, 'review'), manageEnabled: allowsWorkflow(project, 'mine'),
+    reviewMode: project.reviewMode ?? (canComment(mode) ? 'comment' : 'review'),
+  }
 }
 
 export function ProjectDialog({ project }: { project?: Project }) {
@@ -86,17 +95,19 @@ export function ProjectDialog({ project }: { project?: Project }) {
   const local = form.platform === 'local'
   const working = form.head === 'WORKTREE'
   const slug = local ? form.slug.trim() || form.path.trim().replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || '' : repositorySlug(form.platform, form.slug)
-  const needsTrust = form.mode !== 'review' || form.test !== 'none'
+  const noWorkflow = !local && !form.reviewEnabled && !form.manageEnabled
+  const needsTrust = form.mode !== 'review' || form.test !== 'none' || canReviewComment(form)
   const invalid = !local && !slug && (!!form.slug.trim() || attempted)
   const missingTest = form.mode === 'publish' && form.test === 'none'
   const unconfirmed = needsTrust && confirm.trim() !== slug
   const issue = !slug ? local ? '请填写本地 Git 仓库的绝对路径。' : form.platform === 'github' ? '请输入 owner/repo 或 github.com 的 HTTPS 链接。' : '请输入组织/项目/仓库，或 dev.azure.com、组织.visualstudio.com 的 HTTPS 仓库链接。'
+    : noWorkflow ? '请至少选择一种 PR 用途。'
     : missingTest ? '自动发布必须先选择验证方式。' : unconfirmed ? '请在授权框内输入上方显示的完整仓库标识。' : ''
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (issue) {
       setAttempted(true)
-      const field = !slug ? local ? '[name="path"]' : '[name="slug"]' : missingTest ? 'select[aria-label="验证方式"]' : '[name="confirm"]'
+      const field = !slug ? local ? '[name="path"]' : '[name="slug"]' : noWorkflow ? '[name="reviewEnabled"]' : missingTest ? 'select[aria-label="验证方式"]' : '[name="confirm"]'
       const input = event.currentTarget.querySelector<HTMLElement>(field)
       input?.focus({ preventScroll: true })
       input?.scrollIntoView({ block: 'center' })
@@ -105,17 +116,29 @@ export function ProjectDialog({ project }: { project?: Project }) {
     const result = await post<Project>('projects', { ...form, path: form.path.trim(), slug, id: project?.id, confirm }, project ? '项目设置已保存' : '已添加仓库，正在同步')
     if (!result) return
     show(null)
-    if (!project) { setScope(local ? 'review' : 'mine'); go('desk') }
+    if (!project) { setScope(local || form.reviewEnabled ? 'review' : 'mine'); go('desk') }
   }
   const selected = form.identity || (form.platform === 'azure' ? data.settings.azureIdentity : data.settings.githubIdentity)
   return <Dialog title={project ? '编辑仓库' : '添加仓库'} close={() => show(null)} className="project-dialog">
     <form onSubmit={submit}>
       <div className="form-body">
-        {!project ? <div className="platform-select">{(['github', 'azure', 'local'] as const).map(platform => <button key={platform} type="button" aria-pressed={form.platform === platform} onClick={() => { if (platform !== form.platform) { setForm({ ...blank, platform }); setConfirm(''); setAttempted(false) } }}><SourceIcon platform={platform} size={16} />{platformName[platform]}</button>)}</div>
+        {!project ? <div className="platform-select">{(['github', 'azure', 'local'] as const).map(platform => <button key={platform} type="button" aria-pressed={form.platform === platform} onClick={() => { if (platform !== form.platform) { setForm(newProject(platform)); setConfirm(''); setAttempted(false) } }}><SourceIcon platform={platform} size={16} />{platformName[platform]}</button>)}</div>
           : <div className="project-id"><SourceIcon platform={project.platform} />{project.slug}{!project.enabled && <small>已暂停</small>}</div>}
         {!local && !project && <label>仓库地址或标识<input autoFocus name="slug" value={form.slug} aria-invalid={invalid} aria-describedby={invalid ? 'project-error' : undefined} placeholder={form.platform === 'github' ? 'owner/repository 或 GitHub 链接' : '组织/项目/仓库 或 Azure DevOps 链接'} onChange={event => { update({ slug: event.target.value }); setConfirm('') }} onBlur={() => { if (slug) update({ slug }) }} /></label>}
         {invalid && <p id="project-error" className="error" role="alert">{issue}</p>}
-        {!local && !project && <p className="first-sync">同步开放的 PR 和分配给你的任务。此仓库默认不自动评审，可在「我的评审」中按作者添加规则。</p>}
+        {!local && <fieldset className="pr-workflows">
+          <legend>仓库用途（可多选，之后可修改）</legend>
+          <label className="check-field"><input type="checkbox" name="reviewEnabled" checked={!!form.reviewEnabled}
+            onChange={event => { update({ reviewEnabled: event.target.checked }); setConfirm('') }} />评审他人的 PR（Auto Review）</label>
+          <p>显示在「我的评审」。仅按已开启的作者规则自动评审。</p>
+          {form.reviewEnabled && <label>评审权限<Select label="评审权限" value={form.reviewMode ?? 'review'}
+            options={[{ value: 'review', label: '只读 · 建议仅保存在本地' }, { value: 'comment', label: '发布评审评论 · 允许手动批准' }]}
+            onChange={value => { update({ reviewMode: value === 'comment' ? 'comment' : 'review' }); setConfirm('') }} /></label>}
+          <label className="check-field"><input type="checkbox" name="manageEnabled" checked={!!form.manageEnabled}
+            onChange={event => { update({ manageEnabled: event.target.checked }); setConfirm('') }} />管理我的 PR（Manage My PR）</label>
+          <p>显示在「我的 PR」。按规则验证来评、处理构建和修复。关闭后保留历史。</p>
+          {noWorkflow && <p className="error" role="alert">请至少选择一种用途。若要全部停用，请暂停仓库。</p>}
+        </fieldset>}
         {!local && <><label>{form.platform === 'github' ? 'GitHub 账号与凭据' : '访问凭据'}<Identity platform={form.platform} value={form.identity} inherit accounts={form.platform === 'github' ? accounts : undefined} onChange={identity => { update({ identity }); setConfirm('') }} /></label>
           {form.platform === 'github' && <>
             <p>选择 @账号可固定此仓库的访问身份，不影响其他仓库。{' '}
@@ -135,14 +158,16 @@ export function ProjectDialog({ project }: { project?: Project }) {
           <label className="check-field"><input type="checkbox" checked={working} onChange={event => update({ head: event.target.checked ? 'WORKTREE' : 'HEAD' })} />监听当前仓库已跟踪文件的未提交改动</label>
         </> : <label>PR 归属标识（可选，不改变登录身份）<input value={form.user} onChange={event => update({ user: event.target.value })} placeholder={form.platform === 'github' ? '留空使用所选 GitHub 账号' : '默认使用当前账号，可指定用户 ID 或账号名'} /></label>}
         <div className="field-pair">
-          <label>自动化权限<Select label="自动化权限" value={form.mode} options={Object.entries(modeName).filter(([key]) => !local || ['review', 'edit'].includes(key)).map(([value, label]) => ({ value, label }))} onChange={input => { const mode = input as Mode; update({ mode, test: canEdit(mode) ? form.test : 'none' }); setConfirm('') }} /></label>
+          <label>{local ? '自动化权限' : form.manageEnabled ? '我的 PR 与任务权限' : '任务权限'}<Select label="自动化权限" value={form.mode} options={Object.entries(modeName).filter(([key]) => !local || ['review', 'edit'].includes(key)).map(([value, label]) => ({ value, label }))} onChange={input => { const mode = input as Mode; update({ mode, test: canEdit(mode) ? form.test : 'none' }); setConfirm('') }} /></label>
           <label>验证方式<Select label="验证方式" disabled={!canEdit(form.mode)} value={form.test} options={Object.entries(checkNames).map(([value, label]) => ({ value, label }))} onChange={test => update({ test: test as Verification })} /></label>
         </div>
         {needsTrust ? <div className="authorize">
-          {form.mode === 'comment' ? <p><strong>仅发布评论</strong>：自动发布评审建议和已授权的评论回复，不修改代码。Approve 必须由你手动确认。</p> : <p><strong>{modeName[form.mode]}</strong>：允许 Codex 在独立工作树中编辑文件{form.test !== 'none' ? '，并在本机运行此仓库选定的测试命令' : ''}。仅对可信仓库启用。</p>}
-          {form.mode === 'publish' && <p className="error">允许自动发布评审、回复评论、提交并推送修复、创建 PR。不自动批准或合并。{form.test === 'none' && '必须选择项目测试。'}</p>}
+          {canReviewComment(form) && <p>可发布评审建议。Approve 仍需手动确认。</p>}
+          {form.manageEnabled && canComment(form.mode) && <p>可按规则回复自己 PR 的来评。</p>}
+          {canEdit(form.mode) && <p><strong>{modeName[form.mode]}</strong>：允许 Codex 在独立工作树中编辑文件{form.test !== 'none' ? '，并在本机运行此仓库选定的测试命令' : ''}。仅对可信仓库启用。</p>}
+          {form.mode === 'publish' && <p className="error">允许提交并推送{form.manageEnabled ? '修复和' : ''}任务改动、创建 PR。不自动批准或合并。{form.test === 'none' && '必须选择项目测试。'}</p>}
           <label>输入「{slug || '仓库标识'}」确认授权<input name="confirm" value={confirm} disabled={!slug} aria-invalid={attempted && !!slug && unconfirmed} placeholder={slug || '请先填写仓库'} autoComplete="off" onChange={event => setConfirm(event.target.value)} /></label>
-          {attempted && slug && issue && <span className="error" role="alert">{issue}</span>}
+          {attempted && slug && issue && !noWorkflow && <span className="error" role="alert">{issue}</span>}
         </div> : <p className="form-note"><LockKeyhole size={15} />评审会通过本机 CLI 将相关代码交给所选模型，默认使用 Codex。只读模式不推送或发布评论。</p>}
       </div>
       <div className="form-actions"><button className="btn" type="button" onClick={() => show(null)}>取消</button><button className="btn primary" disabled={busy}>{busy ? '正在保存…' : project ? '保存设置' : '添加并同步'}</button></div>
@@ -198,8 +223,12 @@ export function Repositories() {
           <div className="subtle">{project.platform === 'local' ? `${project.head} 对比 ${project.base}` : project.platform === 'github'
             ? `${project.identity.includes(':') ? accountLabel(project.identity) : project.identity || '继承平台身份'}${project.viewer ? ` · 已同步 @${project.viewer}` : ''}`
             : `${project.identity || '继承平台身份'}${project.account ? ` · ${project.account}` : ''}`}</div>
+          {project.platform !== 'local' && <div className="workflow-tags">
+            {allowsWorkflow(project, 'review') && <span>评审他人 · {canReviewComment(project) ? '可评论' : '只读'}</span>}
+            {allowsWorkflow(project, 'mine') && <span>管理我的 PR · {modeName[project.mode]}</span>}
+          </div>}
         </div>
-        <span className="access-label"><LockKeyhole size={13} />{modeName[project.mode]}</span>
+        <span className="access-label"><LockKeyhole size={13} />{project.platform === 'local' ? modeName[project.mode] : `任务 · ${canEdit(project.mode) ? modeName[project.mode] : '只读'}`}</span>
         <span className={`repo-status ${project.enabled && !project.syncError ? 'ok' : ''}`}><i />{!project.enabled ? '已暂停' : data.diagnostics.syncing.includes(project.id) ? '同步中' : project.syncError ? '同步异常' : project.lastSync ? `${timeAgo(project.lastSync, time)}同步` : '待同步'}</span>
         <div className="project-controls"><Toggle label={`启用 ${project.slug}`} disabled={busy} checked={project.enabled} onChange={enabled => post('projects/enable', { id: project.id, enabled }, enabled ? '已启用项目并开始同步' : '已暂停项目，保留工作树与历史')} />
           <button className="icon-btn" title={`编辑 ${project.slug}`} aria-label={`编辑 ${project.slug}`} onClick={() => show({ kind: 'project', project })}><Pencil size={16} /></button>

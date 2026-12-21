@@ -430,6 +430,60 @@ test('HTTP integration: local-only API, signed webhook wakeups, validation, snap
   }
 })
 
+test('repository workflow edits retain history, rules and the other queue while blocking disabled PR commands', async context => {
+  const { service, store } = setup(context, async () => answer(), {
+    ...mockProvider,
+    async sync(repo) {
+      const other = review(repo)
+      const mine = review(repo, { kind: 'mine', id: 'mine', session: 'mine', number: 20, comments: [
+        { id: '42', thread: 'root', author: 'Jo', body: 'Check this', location: 'file:1', incoming: true, resolved: false, updated: 1 },
+      ] })
+      return feed(repo, [other, mine])
+    },
+  })
+  context.mock.method(service.worker, 'pump', () => {})
+  const input = { platform: 'github', slug: 'org/repo' }
+  await assert.rejects(service.project({ ...input, reviewEnabled: false, manageEnabled: false }), /至少选择/)
+  await assert.rejects(service.project({ ...input, reviewMode: 'comment' }), /确认/)
+  const { id } = await service.project({ ...input, reviewEnabled: true, manageEnabled: false, reviewMode: 'review' })
+  await settle(service)
+  const visible = () => store.snapshot(service.diagnostics).items.map(item => item.kind).sort()
+  const queued = () => store.rows('run').filter(job => job.state === 'queued').map(job => job.kind).sort()
+  assert.deepEqual(visible(), ['review'])
+  assert.deepEqual(queued(), [])
+  const other = store.rows('item')[0]
+  const rule = ruleFor(other)
+  service.reviewRule({ project: id, author: rule.author, action: 'enable' })
+  await settle(service)
+  assert.deepEqual(queued(), ['review'])
+  await service.project({ ...input, id, manageEnabled: true })
+  await settle(service)
+  assert.deepEqual(queued(), ['review', 'validate'])
+  const original = store.get('item', 'mine')!
+  await service.project({ ...input, id, reviewEnabled: false })
+  await settle(service)
+  assert.deepEqual(visible(), ['mine'])
+  assert.deepEqual(queued(), ['validate'])
+  assert.equal(store.get('item', 'mine')?.lastJob, original.lastJob)
+  assert.equal(store.get('item', other.id)?.closed, false)
+  assert.deepEqual(store.settings.reviewRules, [rule])
+  assert.throws(() => service.reviewRule({ project: id, author: rule.author, action: 'enable' }), /开启/)
+  assert.throws(() => service.reviewOnce(reviewRequest(other)), /未开启/)
+  assert.throws(() => prCommand(service, { action: 'show', item: other.id }), /未找到/)
+  assert.deepEqual(prCommand(service, { action: 'list', kind: 'review' }), { items: [], nextOffset: null })
+  await service.project({ ...input, id })
+  await settle(service)
+  assert.deepEqual(visible(), ['mine'])
+  await service.project({ ...input, id, reviewEnabled: true, manageEnabled: false })
+  await settle(service)
+  assert.deepEqual(visible(), ['review'])
+  assert.deepEqual(queued(), ['review'])
+  assert.equal(store.get('run', original.lastJob!)?.state, 'superseded')
+  assert.throws(() => service.submit({ item: 'mine', text: 'check', nonce: randomUUID(), intent: 'ask' }), /未开启/)
+  assert.throws(() => service.recheck({ item: 'mine', head: original.head, nonce: randomUUID(), comment: '42', updated: 1 }), /开启管理/)
+  assert.equal(store.get('item', 'mine')?.comments[0].body, 'Check this')
+})
+
 test('per-repository GitHub account bindings survive sync and a failed change leaves the old binding intact', async context => {
   let deny = false
   const { service, store } = setup(context, async () => answer(), {

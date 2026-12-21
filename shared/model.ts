@@ -52,6 +52,9 @@ export interface ProjectInput {
   slug: string
   path: string
   identity: string
+  reviewEnabled?: boolean
+  manageEnabled?: boolean
+  reviewMode?: 'review' | 'comment'
   mode: Mode
   test: Verification
   enabled: boolean
@@ -262,6 +265,19 @@ export const platformName: Record<Platform, string> = { github: 'GitHub', azure:
 export const modeName: Record<Mode, string> = { review: '只读评审', comment: '仅发布评论', edit: '本地修改', publish: '自动发布' }
 export const canEdit = (mode?: Mode) => mode === 'edit' || mode === 'publish'
 export const canComment = (mode?: Mode) => mode === 'comment' || mode === 'publish'
+
+// Existing connections predate the two PR workflows and allowed both.
+export function allowsWorkflow(project: ProjectInput, kind: Kind) {
+  if (project.platform === 'local') return true
+  if (kind === 'review') return project.reviewEnabled !== false
+  if (kind === 'mine') return project.manageEnabled !== false
+  return true
+}
+
+export function canReviewComment(project?: ProjectInput) {
+  return !!project && project.platform !== 'local' && allowsWorkflow(project, 'review') && canComment(project.reviewMode ?? project.mode)
+}
+
 export const checkNames: Record<Verification, string> = { none: '仅检查差异', node: 'node --test', npm: 'npm test', pytest: 'python -m pytest', dotnet: 'dotnet test --no-restore' }
 export const jobNames: Record<JobKind, string> = { review: '代码评审', validate: '验证评论', implement: '实现任务', edit: '修改代码', answer: '继续处理', chat: '对话' }
 export const label = (item: WorkItem) => item.kind === 'issue' ? `GitHub Issue #${item.number}` : item.kind === 'task' ? `${item.platform === 'local' ? '本地任务' : 'ADO Task'} #${item.number}` : item.platform === 'local' ? '本地评审' : `PR #${item.number}`
@@ -327,6 +343,7 @@ export const reviewBatchLimit = 100
 
 export function manualReviewReason(item: WorkItem, project?: Project) {
   if (item.kind !== 'review' || !project?.enabled || project.id !== item.project) return '请选择已启用仓库中的他人 PR 或本地变更。'
+  if (!allowsWorkflow(project, item.kind)) return '此仓库未开启「评审他人的 PR」。'
   if (['running', 'queued', 'waiting'].includes(item.state)) return '当前版本正在处理或等待你回答。'
   return reviewBlocker(item)
 }
@@ -356,7 +373,7 @@ export function needsApproval(item: WorkItem) {
 
 export function batchApprovalBlocker(item: WorkItem, project: Project | undefined, settings: Settings) {
   if (!needsApproval(item) || !item.lastJob) return '仅支持已完成当前版本评审、无发现且待我批准的 PR。'
-  if (!project?.enabled || project.id !== item.project || project.platform !== item.platform || !canComment(project.mode)) return '仓库未启用或未授权远端操作。'
+  if (!project?.enabled || project.id !== item.project || project.platform !== item.platform || !canReviewComment(project)) return '仓库未启用或未授权远端操作。'
   if (!visibleInReviewList(item, settings)) return '已不在当前评审范围。'
   return ''
 }

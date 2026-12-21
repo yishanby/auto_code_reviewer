@@ -57,6 +57,16 @@ function graph(pulls: unknown[], more = false) {
     pullRequests: { nodes: pulls, pageInfo: { hasNextPage: more, endCursor: more ? 'page-2' : null } } } } }
 }
 
+test('GitHub limits PRs to the selected workflow after classifying the authenticated viewer', async () => {
+  const config = { ...settings, pullIssues: false }
+  const mock: Transport = async () => graph([ghPull, { ...ghPull, number: 315, author: { login: 'Taylor' } }])
+  for (const reviewEnabled of [true, false]) {
+    const repo = { ...githubRepo, reviewEnabled, manageEnabled: !reviewEnabled }
+    const result = await github(repo, config, mock).sync(repo, config)
+    assert.deepEqual(result.prs.map(item => item.number), [reviewEnabled ? 315 : 314])
+  }
+})
+
 test('GitHub: pagination, open assigned issues, PR identity, statuses, approvals, comments, and write paths', async () => {
   const writes: { path: string; body: unknown }[] = []
   const mock: Transport = async (path, data) => {
@@ -261,6 +271,22 @@ test('Azure: assigned WIQL tasks, PR links, branch metadata, thread identities, 
   assert.match(writes[0].path, /threads\/6\/comments/)
   assert.match(writes[1].path, /threads\?/)
   assert.deepEqual((writes[2].body as { workItemRefs: unknown }).workItemRefs, [{ id: '1234' }])
+})
+
+test('Azure skips own PR detail calls when only reviewing other authors', async () => {
+  const repo = { ...azureRepo, manageEnabled: false }
+  const config = { ...settings, onlyAutoReviews: true, pullTasks: false }
+  const calls: string[] = []
+  const client = azure(repo, config, async path => {
+    calls.push(path)
+    if (path.includes('/connectionData?')) return { authenticatedUser: person }
+    if (path.includes('repositories/console?')) return { id: 'repo-guid', project: { id: 'project-guid' } }
+    if (path.includes('searchCriteria.status=active')) return { value: [adoPull, { ...adoPull, pullRequestId: 13, createdBy: reviewer }] }
+    throw Error(`Unexpected detail call: ${path}`)
+  })
+  const result = await client.sync(repo, config)
+  assert.deepEqual(result.prs.map(item => item.number), [13])
+  assert.equal(calls.length, 3)
 })
 
 test('scoped Azure sync avoids per-PR fan-out and requires active published PRs even for tracked authors', async () => {

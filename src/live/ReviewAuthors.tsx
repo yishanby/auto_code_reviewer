@@ -1,5 +1,5 @@
 import { CodeXml, Workflow } from 'lucide-react'
-import { autoReviews, canComment, currentReview, manualReviewReason, reviewAuthorKey, reviewAuthors, reviewRequest, type ReviewRuleAction, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, autoReviews, canReviewComment, currentReview, manualReviewReason, reviewAuthorKey, reviewAuthors, reviewRequest, type ReviewRuleAction, type WorkItem } from '../../shared/model'
 import type { ModelCheck, ReviewPass } from '../../shared/review'
 import { AddReviewRule, ReviewRules, type RuleSource } from '../ReviewRules'
 import { findProject, jobFor, useLive } from './client'
@@ -21,12 +21,13 @@ function useReviewRules() {
   const { data, busy, go } = useLive()
   const actions = useRuleActions()
   const authors = [...reviewAuthors(data.items, true).values()]
-  const sources: RuleSource[] = data.projects.filter(repo => repo.platform !== 'local').map(repo => ({
-    id: repo.id, name: repo.slug, provider: repo.platform === 'github' ? 'GitHub' : 'Azure DevOps', enabled: repo.enabled, canComment: canComment(repo.mode),
+  const sources: RuleSource[] = data.projects.filter(repo => repo.platform !== 'local' && allowsWorkflow(repo, 'review')).map(repo => ({
+    id: repo.id, name: repo.slug, provider: repo.platform === 'github' ? 'GitHub' : 'Azure DevOps', enabled: repo.enabled, canComment: canReviewComment(repo),
     authors: authors.filter(item => item.project === repo.id).map(item => ({ value: reviewAuthorKey(item), label: authorLabel(item) }))
       .sort((left, right) => left.label.localeCompare(right.label)),
   }))
-  return { sources, rules: data.settings.reviewRules, claude: data.diagnostics.claude, busy, ...actions, connect: () => go('repos') }
+  const rules = data.settings.reviewRules.filter(rule => sources.some(source => source.id === rule.project))
+  return { sources, rules, claude: data.diagnostics.claude, busy, ...actions, connect: () => go('repos') }
 }
 
 export function PrReviewRule({ item, compact }: { item: WorkItem; compact?: boolean }) {
@@ -37,7 +38,7 @@ export function PrReviewRule({ item, compact }: { item: WorkItem; compact?: bool
   if (!author || !repo?.enabled || item.closed) return null
   const source: RuleSource = {
     id: repo.id, name: repo.slug, provider: repo.platform === 'github' ? 'GitHub' : 'Azure DevOps', enabled: repo.enabled,
-    canComment: canComment(repo.mode), authors: [{ value: author, label: authorLabel(item) }],
+    canComment: canReviewComment(repo), authors: [{ value: author, label: authorLabel(item) }],
   }
   return <AddReviewRule sources={[source]} rules={data.settings.reviewRules} claude={data.diagnostics.claude} busy={busy} {...actions} connect={() => go('repos')}
     compact={compact} target={{ project: repo.id, author, number: item.number }} />

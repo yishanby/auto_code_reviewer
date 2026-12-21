@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { batchApprovalBlocker, canComment, currentReview, type ApprovalPrompt, type Project, type Settings, type WorkItem } from '../shared/model'
+import { batchApprovalBlocker, canReviewComment, currentReview, type ApprovalPrompt, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
 import { transport, type Transport } from './providers/api'
 import { Store } from './store'
@@ -59,7 +59,7 @@ export class ManualApprovals {
     const project = item && this.store.get('project', item.project)
     if (!item || !project?.enabled || project.platform === 'local' || item.platform !== project.platform || !currentReview(item)) throw new InputError('只能批准已完成当前版本评审的他人开放 PR。', 409)
     if (item.head !== head) throw new InputError('提交已变更，请先查看最新评审。', 409)
-    if (!canComment(project.mode)) throw new InputError('当前项目未授权远端操作，请到原平台批准。', 403)
+    if (!canReviewComment(project)) throw new InputError('当前项目未授权远端评审操作，请到原平台批准。', 403)
     if (item.myApproval === 'approved') throw new InputError('当前账号已批准。', 409)
     if (batchJob) {
       const reason = batchApprovalBlocker(item, project, this.store.settings)

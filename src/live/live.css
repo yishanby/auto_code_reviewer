@@ -204,7 +204,11 @@
 .connected-list h2 button { margin-left: auto; }
 .connected-row { padding: 17px 0; display: grid; grid-template-columns: 25px minmax(0, 1fr) 110px 125px 83px; align-items: center; gap: 8px 13px; border-top: 1px solid var(--line); }
 .project-controls { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
-.form-body .first-sync { margin-top: -10px; font-size: 12px; }
+.pr-workflows { margin: 0; padding: 12px 14px; min-width: 0; display: grid; gap: 9px; border: 1px solid var(--line); border-radius: 10px; }
+.pr-workflows legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
+.form-body .pr-workflows p { margin: -4px 0 0 22px; font-size: 12px; }
+.workflow-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.workflow-tags span { color: var(--brand-ink); background: var(--soft); padding: 3px 6px; font-size: 11px; border-radius: 5px; }
 .form-body input[aria-invalid=true] { border-color: #cf6079; }
 .authorize .error { margin-top: 0; font-size: 12px; }
 .connected-row strong small { margin-left: 9px; font-size: 11px; font-weight: 500; color: var(--brand-ink); padding: 3px 6px; background: var(--soft); border-radius: 5px; }

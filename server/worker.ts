@@ -1,4 +1,4 @@
-import { activeReviewRule, canComment, canEdit, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
+import { activeReviewRule, allowsWorkflow, canComment, canEdit, canReviewComment, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewPass, type ReviewReport } from '../shared/review'
 import type { Assistant, AssistantOutput } from './codex'
 import { Conversations, verifyLinkedTree } from './conversations'
@@ -57,7 +57,7 @@ export class Worker {
   private async fetchReviewDetails(id: string) {
     const item = this.store.get('item', id)
     const project = item && this.store.get('project', item.project)
-    if (!item || !project?.enabled || item.closed || item.platform !== 'azure' || project.platform !== 'azure' || item.kind !== 'review' ||
+    if (!item || !project?.enabled || !allowsWorkflow(project, 'review') || item.closed || item.platform !== 'azure' || project.platform !== 'azure' || item.kind !== 'review' ||
       this.store.settings.onlyAutoReviews && item.draft) {
       throw new InputError('请选择已启用仓库中的开放 Azure DevOps PR。', 409)
     }
@@ -68,7 +68,7 @@ export class Worker {
     const details = await client.reviewDetails(item)
     const latest = this.store.get('item', id)
     const repo = this.store.get('project', project.id)
-    if (!latest || latest.closed || !repo?.enabled || latest.kind !== item.kind || latest.project !== item.project ||
+    if (!latest || latest.closed || !repo?.enabled || !allowsWorkflow(repo, 'review') || latest.kind !== item.kind || latest.project !== item.project ||
       latest.head !== item.head || latest.base !== item.base || latest.source !== item.source || latest.target !== item.target ||
       latest.draft !== item.draft || latest.authorId !== item.authorId || repo.viewer !== project.viewer ||
       identity(repo, this.store.settings) !== identity(project, settings)) throw new InputError('PR 或账号已变化，请刷新后重试。', 409)
@@ -95,6 +95,17 @@ export class Worker {
     else this.finish(run, 'cancelled', '已取消')
   }
 
+  enforceWorkflows(project: Project) {
+    for (const job of this.store.rows('run')) {
+      if (job.state !== 'running' && job.state !== 'queued') continue
+      const item = this.store.get('item', job.item)
+      if (!item || item.project !== project.id || allowsWorkflow(project, item.kind)) continue
+      const reason = '已关闭此仓库的 PR 用途'
+      if (this.active?.job === job.id) this.active.controller.abort(new Superseded(reason))
+      else this.finish(job, 'superseded', reason)
+    }
+  }
+
   enforceReviewRules() {
     const settings = this.store.settings
     for (const job of this.store.rows('run')) {
@@ -113,6 +124,8 @@ export class Worker {
     if (!job || !['failed', 'cancelled'].includes(job.state)) throw new InputError('此作业不可重试。')
     const item = this.store.get('item', job.item)
     if (!item || item.closed || job.head !== item.head || item.lastJob !== id || !matchesWorkflow(job, item)) throw new InputError('工作项已更新，请查看新版本。')
+    const project = this.store.get('project', item.project)
+    if (!project?.enabled || !allowsWorkflow(project, item.kind)) throw new InputError('仓库或对应的 PR 用途已停用。', 409)
     this.store.transaction(() => {
       this.store.put('run', { ...job, automatic: job.kind === 'review' ? false : job.automatic, state: 'queued', stage: '等待重试', error: undefined, finished: undefined, started: undefined })
       this.store.put('item', { ...item, state: 'queued', note: '等待重试' })
@@ -145,7 +158,7 @@ export class Worker {
   private async execute(job: TaskRun, signal: AbortSignal) {
     const item = this.store.get('item', job.item)
     const project = item && this.store.get('project', item.project)
-    if (!item || !project?.enabled || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || !matchesWorkflow(job, item) || !this.store.get('project', item.origin)?.enabled) {
+    if (!item || !project?.enabled || !allowsWorkflow(project, item.kind) || item.closed || item.head !== job.head || item.draft && job.kind !== 'chat' || !matchesWorkflow(job, item) || !this.store.get('project', item.origin)?.enabled) {
       this.finish(job, 'superseded', '工作项已经更新、停用或关闭')
       return
     }
@@ -156,14 +169,15 @@ export class Worker {
     const validating = validationBatch(item, job.kind)
     const validation = validating !== undefined
     const writable = canEdit(project.mode) && item.kind !== 'review' && !item.fork && !item.draft
-    const commenting = !job.localOnly && canComment(project.mode) && project.platform !== 'local'
+    const commenting = !job.localOnly && project.platform !== 'local' && (reviewing ? canReviewComment(project) : canComment(project.mode))
     const publishing = !job.localOnly && project.mode === 'publish' && project.platform !== 'local'
     const coordinated = item.kind === 'mine' && !!project.ownership
     const assertCurrent = () => {
       signal.throwIfAborted()
       const current = this.store.get('item', item.id)
       const target = this.store.get('project', project.id)
-      if (!current || current.closed || current.kind !== item.kind || !target?.enabled || !this.store.get('project', item.origin)?.enabled || current.head !== item.head || current.draft !== item.draft || current.project !== item.project ||
+      if (!current || current.closed || current.kind !== item.kind || !target?.enabled || !allowsWorkflow(target, item.kind) ||
+        reviewing && canReviewComment(target) !== canReviewComment(project) || !this.store.get('project', item.origin)?.enabled || current.head !== item.head || current.draft !== item.draft || current.project !== item.project ||
         reviewToken(current) !== reviewToken(item) || current.reviewRound !== item.reviewRound || target.mode !== project.mode || target.identity !== project.identity || target.path !== project.path || target.test !== project.test) {
         throw new Superseded('工作项或权限已变化，已停止旧任务。')
       }

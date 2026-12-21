@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { canComment, currentReview, needsApproval, reviewAuthorKey, reviewAuthors, reviewRequest, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canReviewComment, currentReview, needsApproval, reviewAuthorKey, reviewAuthors, reviewRequest, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
 import { localEditBlocker } from './ownPr'
 import { ownershipCommand } from './ownership'
@@ -48,7 +48,8 @@ function remoteRule(settings: Settings, repo: Project | undefined, project: stri
   const saved = settings.reviewRules.find(rule => rule.project === project && rule.author === author)
   const scope = {
     project, repository: repo?.slug, platform: repo?.platform, projectEnabled: !!repo?.enabled, author,
-    account: saved?.account, canComment: canComment(repo?.mode), exists: !!saved, enabled: !!saved?.enabled, passes: saved?.passes,
+    reviewEnabled: !!repo && allowsWorkflow(repo, 'review'), reviewMode: repo?.reviewMode ?? repo?.mode,
+    account: saved?.account, canComment: canReviewComment(repo), exists: !!saved, enabled: !!saved?.enabled, passes: saved?.passes,
   }
   const version = hash(JSON.stringify([scope, repo?.mode, repo?.viewer, repo?.user, repo && identity(repo, settings)]))
   return { ...scope, version }
@@ -70,7 +71,10 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
     return { rules, local: localRule(settings, projects), onlyAutoReviews: !!settings.onlyAutoReviews }
   }
   if (input.action === 'targets') {
-    const authors = [...reviewAuthors(store.rows('item'), true).values()].filter(item => repos.get(item.project)?.enabled)
+    const authors = [...reviewAuthors(store.rows('item'), true).values()].filter(item => {
+      const repo = repos.get(item.project)
+      return repo?.enabled && allowsWorkflow(repo, 'review')
+    })
     const end = input.offset + 50
     const targets = authors.slice(input.offset, end).map(item => ({
       ...remoteRule(settings, repos.get(item.project), item.project, reviewAuthorKey(item)), displayName: item.author,
@@ -108,7 +112,7 @@ export function prCommand(service: Service, value: unknown) {
     return manageRules(service, input)
   }
   if (input.action === 'list') {
-    const enabled = new Map(store.rows('project').filter(repo => repo.enabled).map(repo => [repo.id, repo.slug]))
+    const enabled = new Map(store.rows('project').filter(repo => repo.enabled && allowsWorkflow(repo, input.kind)).map(repo => [repo.id, repo.slug]))
     const settings = store.settings
     const items = store.rows('item').filter(item => item.kind === input.kind && !item.closed && enabled.has(item.project) && visibleInReviewList(item, settings))
     const end = input.offset + 50
@@ -131,7 +135,7 @@ export function prCommand(service: Service, value: unknown) {
   }
   const item = store.get('item', input.item)
   const project = item && store.get('project', item.project)
-  if (!item || item.closed || (item.kind !== 'review' && item.kind !== 'mine') || !project?.enabled) {
+  if (!item || item.closed || (item.kind !== 'review' && item.kind !== 'mine') || !project?.enabled || !allowsWorkflow(project, item.kind)) {
     throw new InputError('未找到已启用仓库中的开放 PR 或本地比较。', 404)
   }
   const coordinated = item.kind === 'mine' && !!project.ownership
@@ -142,7 +146,7 @@ export function prCommand(service: Service, value: unknown) {
     const blocker = coordinated && !claim ? '请先关联本机开发会话并认领此 PR。' : localEditBlocker(item, project)
     return {
       ...overview(item, project.slug), version, note: item.note, question: item.question, detailsDeferred: !!item.detailsDeferred,
-      source: item.source, mode: project.mode,
+      source: item.source, mode: item.kind === 'review' ? project.reviewMode ?? project.mode : project.mode,
       maintenance: item.kind === 'mine' ? { coordinated, localClaim: !!claim, canEditLocally: !blocker, blocker: blocker || undefined, test: project.test } : undefined,
       approvals: item.approvals, requested: item.requested,
       rule: author ? remoteRule(store.settings, project, item.project, author) : undefined,
