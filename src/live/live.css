@@ -92,6 +92,12 @@
 .review-toolbar, .batch-actions, .batch-actions label, .batch-info { display: flex; align-items: center; gap: 12px; }
 .review-toolbar { border-top: 1px solid var(--line); padding: 10px 24px 10px 26px; flex-wrap: wrap; background: #fbfbfe; color: var(--secondary); font-size: 12.5px; }
 .batch-actions label { cursor: pointer; gap: 8px; }
+.batch-actions { flex-wrap: wrap; }
+.modal.batch-vote { width: min(680px, calc(100% - 28px)); }
+.batch-vote-row { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.batch-vote-row a { color: var(--brand-ink); }
+.batch-vote-row .warn { color: #925910; }
+.batch-vote-row .ok { color: var(--green); }
 .batch-actions + div { border-left: 1px solid var(--border); padding: 0 0 0 14px; flex: 1; min-width: 250px; background: transparent; }
 .batch-info .link { margin-left: auto; }
 .live-app .work-table .item-heading input { flex: none; }

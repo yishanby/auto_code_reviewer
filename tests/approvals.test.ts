@@ -14,7 +14,7 @@ function sample(context: TestContext, azure = false) {
   store.put('project', repo)
   store.put('item', item)
   const input = { item: item.id, head: item.head }
-  const tracker = { head: item.head, actor: repo.viewer!, approved: false, author: 'other', writes: [] as { path: string; body: unknown; method?: string }[] }
+  const tracker = { head: item.head, actor: repo.viewer!, approved: false, author: 'other', draft: false, writes: [] as { path: string; body: unknown; method?: string }[] }
   const mock: Transport = async (path, body, method) => {
     if (body !== undefined) {
       tracker.writes.push({ path, body, method })
@@ -23,12 +23,12 @@ function sample(context: TestContext, azure = false) {
     }
     if (azure) {
       if (path.includes('connectionData')) return { authenticatedUser: { id: tracker.actor, displayName: 'Reviewer' } }
-      return { status: 'active', targetRefName: 'refs/heads/main', createdBy: { id: tracker.author }, lastMergeSourceCommit: { commitId: tracker.head },
+      return { status: 'active', isDraft: tracker.draft, targetRefName: 'refs/heads/main', createdBy: { id: tracker.author }, lastMergeSourceCommit: { commitId: tracker.head },
         reviewers: [{ id: 'other', vote: 10 }, { id: tracker.actor, vote: tracker.approved ? 10 : 0 }] }
     }
     if (path === '/user') return { login: tracker.actor, type: 'User' }
     if (path.includes('/reviews?')) return [{ user: { login: tracker.approved ? tracker.actor : 'other' }, state: 'APPROVED', commit_id: tracker.head }]
-    return { state: 'open', user: { login: tracker.author }, head: { sha: tracker.head }, base: { ref: 'main' } }
+    return { state: 'open', draft: tracker.draft, user: { login: tracker.author }, head: { sha: tracker.head }, base: { ref: 'main' } }
   }
   return { store, repo, item, input, tracker, manual: new ManualApprovals(store, () => mock) }
 }
@@ -56,6 +56,49 @@ test('No findings is a completed review result, not approval, and another review
 
 for (const azure of [false, true]) {
   const platform = azure ? 'Azure DevOps' : 'GitHub'
+  test(`${platform}: batch preview never votes; a stale selection cannot block or approve another item`, async context => {
+    const { manual, input, tracker, store, item } = sample(context, azure)
+    const second = { ...item, id: 'second', number: 20, session: 'second', lastJob: 'review-2' }
+    store.put('item', second)
+    const firstTicket = await manual.prepare({ ...input, batchJob: item.lastJob })
+    const secondTicket = await manual.prepare({ item: second.id, head: second.head, batchJob: second.lastJob })
+    assert.equal(tracker.writes.length, 0)
+    store.put('item', { ...item, lastJob: 'new-round' })
+    await assert.rejects(manual.confirm({ ...input, ticket: firstTicket.ticket }), /轮次/)
+    assert.equal(tracker.writes.length, 0)
+    const confirmation = { item: second.id, head: second.head, ticket: secondTicket.ticket }
+    await manual.confirm(confirmation)
+    assert.equal(tracker.writes.length, 1)
+    assert.match(tracker.writes[0].path, /\/20\//)
+    assert.equal(store.get('item', item.id)?.myApproval, 'pending')
+    assert.equal(store.get('item', second.id)?.myApproval, 'approved')
+    await assert.rejects(manual.confirm(confirmation), /确认已失效/)
+    assert.equal(tracker.writes.length, 1)
+  })
+
+  test(`${platform}: batch approval revalidates clean findings, scope, draft status and expiration`, async context => {
+    const { manual, input, tracker, store, item } = sample(context, azure)
+    let now = Date.now()
+    context.mock.method(Date, 'now', () => now)
+    const prepare = () => manual.prepare({ ...input, batchJob: item.lastJob })
+    const clean = await prepare()
+    store.put('item', { ...item, findings: [{ file: 'test.ts', line: 1, priority: 'P1', text: 'Broken' }] })
+    await assert.rejects(prepare(), /无发现/)
+    await assert.rejects(manual.confirm({ ...input, ticket: clean.ticket }), /无发现/)
+    store.put('item', item)
+    const draft = await prepare()
+    tracker.draft = true
+    await assert.rejects(manual.confirm({ ...input, ticket: draft.ticket }), /未确认已发布/)
+    tracker.draft = false
+    const expires = await prepare()
+    now = expires.expires
+    await assert.rejects(manual.confirm({ ...input, ticket: expires.ticket }), /确认已失效/)
+    const scope = await prepare()
+    store.put('config', { ...store.settings, onlyAutoReviews: true, reviewRules: [] })
+    await assert.rejects(manual.confirm({ ...input, ticket: scope.ticket }), /范围/)
+    assert.equal(tracker.writes.length, 0)
+  })
+
   test(`${platform}: preview performs zero writes, explicit one-use confirmation submits exactly one personal approval`, async context => {
     const { manual, input, tracker, store, item } = sample(context, azure)
     await assert.rejects(manual.confirm({ ...input, ticket: randomUUID() }), /确认已失效/)

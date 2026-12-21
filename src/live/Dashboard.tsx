@@ -7,7 +7,7 @@ import { ReviewSelection } from '../ReviewRules'
 import { BuildState, Empty, Popup, Select } from '../ui'
 import { active, activeItem, elapsedTime, findProject, jobFor, useLive, type Scope } from './client'
 import { Association, Choices, Initials, ItemActions, itemStatus, OriginalLink, SourceIcon } from './Common'
-import { ApprovalShortcut, ReviewStatus } from './Approval'
+import { ApprovalShortcut, BatchApprove, ReviewStatus } from './Approval'
 import { authorLabel, AuthorReview, AuthorSummary, PrReviewRule } from './ReviewAuthors'
 
 const scopes = [
@@ -166,6 +166,7 @@ function ReviewToolbar({ eligible, picked, choose, author, local, approvalCount,
     notify(`已将 ${result.queued} 项加入评审队列${skipped}`, !!skipped)
   }
   return <ReviewSelection eligible={eligible} picked={picked} repeat={picked.filter(currentReview).length} choose={choose} review={review} busy={busy}
+    approval={<BatchApprove picked={picked} clear={() => choose([])} />}
     quickFilter={<ApprovalFilter count={approvalCount} selected={selected} change={toggle} />}>
     {!local && (author && !multiple ? <AuthorReview item={author} /> : <AuthorSummary author={author} />)}
   </ReviewSelection>

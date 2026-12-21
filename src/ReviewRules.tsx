@@ -7,9 +7,10 @@ import type { Provider } from './domain'
 import { ReviewPlan, type TestModels } from './ReviewPlan'
 import { Dialog, ProviderIcon, Select, Toggle } from './ui'
 
-export function ReviewSelection<Item>({ eligible, picked, repeat, choose, review, busy, children, quickFilter }: {
+export function ReviewSelection<Item>({ eligible, picked, repeat, choose, review, busy, children, quickFilter, approval }: {
   eligible: Item[]; picked: Item[]; repeat: number; choose: (items: Item[]) => void; review: () => void; busy?: boolean; children?: ReactNode
   quickFilter?: ReactNode
+  approval?: ReactNode
 }) {
   const all = picked.length > 0 && picked.length === Math.min(eligible.length, reviewBatchLimit)
   return <div className="review-toolbar">
@@ -18,6 +19,7 @@ export function ReviewSelection<Item>({ eligible, picked, repeat, choose, review
         ref={input => { if (input) input.indeterminate = !!picked.length && !all }} onChange={() => choose(all ? [] : eligible.slice(0, reviewBatchLimit))} />
         {eligible.length > reviewBatchLimit ? `前 ${reviewBatchLimit} 项` : '全选'}</label>
       <button className={`btn small ${picked.length ? 'primary' : ''}`} title={picked.length ? '只评审当前选中的版本' : '请先勾选要评审的项目'} disabled={!picked.length || busy} onClick={review}><CodeXml size={15} />Review{picked.length ? ` (${picked.length})` : ''}</button>
+      {approval}
       {!picked.length && quickFilter}
     </div>
     {picked.length ? <div className="batch-info"><span>{repeat > 0 && `含 ${repeat} 项重新评审 · `}仅本次，不添加规则</span><button className="link" onClick={() => choose([])}>清空</button></div> : children}

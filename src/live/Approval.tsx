@@ -1,9 +1,135 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, UserRoundCheck } from 'lucide-react'
-import { buildStatus, canComment, currentReview, needsApproval, platformName, type ApprovalPrompt, type WorkItem } from '../../shared/model'
+import { batchApprovalBlocker, buildStatus, canComment, currentReview, needsApproval, platformName, type ApprovalPrompt, type WorkItem } from '../../shared/model'
 import { ApprovalBadge } from '../ApprovalBadge'
+import { BuildState, Dialog } from '../ui'
 import { Pill } from './Common'
-import { findProject, useLive } from './client'
+import { errorMessage, findProject, request, useLive } from './client'
+
+const batchLimit = 10
+interface VoteRow {
+  item: WorkItem
+  repository: string
+  prompt?: ApprovalPrompt
+  skipped?: string
+  excluded?: boolean
+  result?: string
+  approved?: boolean
+}
+
+export function BatchApprove({ picked, clear }: { picked: WorkItem[]; clear: () => void }) {
+  const { data, time, busy } = useLive()
+  const [rows, setRows] = useState<VoteRow[]>([])
+  const [phase, setPhase] = useState<'preparing' | 'ready' | 'submitting' | 'done'>('ready')
+  const generation = useRef(0)
+  useEffect(() => () => { generation.current++ }, [])
+  const candidates = picked.filter(item => !batchApprovalBlocker(item, findProject(data, item), data.settings))
+  const overflow = candidates.length > batchLimit
+  const completed = rows.filter(row => row.approved).length
+
+  function invalid(row: VoteRow) {
+    if (row.skipped) return row.skipped
+    if (!row.prompt) return '等待核对'
+    if (row.prompt.expires <= time) return '确认已过期，请重新预览'
+    const latest = data.items.find(item => item.id === row.item.id)
+    if (!latest || latest.head !== row.prompt.head || latest.lastJob !== row.prompt.job || latest.target !== row.item.target) return '版本或评审轮次已变化'
+    return batchApprovalBlocker(latest, findProject(data, latest), data.settings)
+  }
+  const ready = rows.filter(row => !row.excluded && !invalid(row))
+
+  function update(id: string, change: Partial<VoteRow>) {
+    setRows(previous => previous.map(row => row.item.id === id ? { ...row, ...change } : row))
+  }
+
+  async function prepare() {
+    if (!candidates.length || overflow || rows.length) return
+    const run = ++generation.current
+    const snapshot = picked.map(item => {
+      const project = findProject(data, item)
+      return { item, repository: project?.slug || item.project, skipped: batchApprovalBlocker(item, project, data.settings) }
+    })
+    setRows(snapshot)
+    setPhase('preparing')
+    for (const { item, skipped } of snapshot) {
+      if (run !== generation.current) return
+      if (skipped) continue
+      try {
+        const prompt = await request<ApprovalPrompt>('approval/prepare', { item: item.id, head: item.head, batchJob: item.lastJob })
+        if (run === generation.current) update(item.id, { prompt })
+      } catch (error) {
+        if (run === generation.current) update(item.id, { skipped: errorMessage(error) })
+      }
+    }
+    if (run === generation.current) setPhase('ready')
+  }
+
+  async function confirm() {
+    if (phase !== 'ready' || !ready.length) return
+    const run = ++generation.current
+    setRows(rows.map(row => ({ ...row, skipped: row.skipped || invalid(row) })))
+    setPhase('submitting')
+    for (const { item, prompt } of ready) {
+      if (run !== generation.current) return
+      if (!prompt || prompt.expires <= Date.now()) {
+        update(item.id, { result: '已过期，未提交' })
+        continue
+      }
+      update(item.id, { result: '正在核对并提交…' })
+      try {
+        const receipt = await request<{ ok: boolean }>('approval/confirm', { item: item.id, head: prompt.head, ticket: prompt.ticket })
+        if (!receipt.ok) throw new Error('未收到确认，请到原平台核对。')
+        update(item.id, { approved: true, result: '已批准' })
+      } catch (error) {
+        update(item.id, { result: `未确认：${errorMessage(error)}` })
+      }
+    }
+    if (run === generation.current) setPhase('done')
+  }
+
+  function close() {
+    if (phase === 'submitting') return
+    generation.current++
+    setRows([])
+    if (phase === 'done') clear()
+  }
+
+  return <>
+    {picked.length > 0 && <button className="btn small" disabled={busy || !candidates.length || overflow}
+      title={overflow ? `一次最多批准 ${batchLimit} 个 PR` : '仅预览所选的无发现、待批准 PR；确认后才会投票'} onClick={prepare}>
+      <UserRoundCheck size={15} />{overflow ? `最多选 ${batchLimit} 项批准` : `批量 Approve (${candidates.length})`}</button>}
+    {rows.length > 0 && createPortal(<Dialog title="批量批准 PR" className="rule-dialog batch-vote" close={close}>
+      <div className="form-body">
+        <p role="status">{phase === 'preparing' ? '逐条核对账号和提交，尚未投票…'
+          : phase === 'done' ? `已确认批准 ${completed} 项，其余 ${rows.length - completed} 项请查看下方结果。`
+            : phase === 'submitting' ? `已确认 ${completed} 项，正在逐条处理，请勿关闭页面。`
+              : `已选 ${rows.length} 项，将批准 ${ready.length} 项。仅投票，不合并。无发现不代表 CI 通过。`}</p>
+        {rows.map(row => {
+          const { item, prompt } = row
+          const reason = invalid(row)
+          const status = row.excluded ? '已取消选择' : !prompt && !row.skipped ? '等待核对' : reason ? `跳过：${reason}` : '待确认'
+          return <section key={item.id} className="batch-vote-row">
+            <label className="check-field">
+              <input type="checkbox" checked={!!row.approved || !reason && !row.excluded && phase !== 'done'}
+                disabled={phase !== 'ready' || !!reason} onChange={event => update(item.id, { excluded: !event.target.checked })} />
+              <strong>{platformName[item.platform]} · {row.repository} #{item.number}</strong>
+            </label>
+            <div>{item.url ? <a href={item.url} target="_blank" rel="noreferrer">{item.title}</a> : item.title}</div>
+            <p>{item.author} → {item.target} · <code title={item.head}>{item.head.slice(0, 12)}</code></p>
+            {prompt && <p>批准账号：<strong>{prompt.actor}</strong> · {item.detailsDeferred ? '检查未加载' : <BuildState build={buildStatus(item.checks)} />}
+              {item.conflict && ' · 有合并冲突'}{item.myApproval === 'changes' && ' · 曾要求修改'}</p>}
+            <strong className={row.approved ? 'ok' : row.result || reason ? 'warn' : ''}>{row.result || status}</strong>
+          </section>
+        })}
+        <p>每项确认有效期 60 秒。ADO 投票针对 PR，不锁定提交。已有自动完成策略的 PR 可能在获批后合并。未确认的投票请先到原平台核对，不会自动重试。</p>
+      </div>
+      <div className="form-actions">
+        <button className="btn" disabled={phase === 'submitting'} onClick={close}>{phase === 'done' ? '关闭' : '取消'}</button>
+        {phase === 'ready' && <button className="btn primary" disabled={!ready.length} onClick={confirm}>确认批准 {ready.length} 个 PR</button>}
+      </div>
+    </Dialog>, document.body)}
+  </>
+}
 
 export function ApprovalShortcut({ item, hero }: { item: WorkItem; hero?: boolean }) {
   const { previewApproval, busy } = useLive()

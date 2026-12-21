@@ -349,6 +349,13 @@ export function needsApproval(item: WorkItem) {
   return noFindings(item) && item.platform !== 'local' && (item.myApproval === 'pending' || item.myApproval === 'previous' || item.myApproval === 'changes')
 }
 
+export function batchApprovalBlocker(item: WorkItem, project: Project | undefined, settings: Settings) {
+  if (!needsApproval(item) || !item.lastJob) return '仅支持已完成当前版本评审、无发现且待我批准的 PR。'
+  if (!project?.enabled || project.id !== item.project || project.platform !== item.platform || !canComment(project.mode)) return '仓库未启用或未授权远端操作。'
+  if (!visibleInReviewList(item, settings)) return '已不在当前评审范围。'
+  return ''
+}
+
 export interface ApprovalPrompt {
   ticket: string
   item: string
