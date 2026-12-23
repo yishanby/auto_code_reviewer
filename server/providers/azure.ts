@@ -20,6 +20,7 @@ const commitDetail = z.object({
 const iterationSchema = z.object({
   id: z.number().int().positive(),
   hasMoreCommits: z.boolean().optional(),
+  sourceRefCommit: commit.nullish(),
   commits: z.array(commitDetail).optional(),
 })
 const pull = z.object({
@@ -223,6 +224,15 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       const iterations = unwrap(iterationSchema, await request(`${path(item.number)}/iterations?includeCommits=true`))
         .sort((left, right) => left.id - right.id)
       const bySha = new Map<string, CommitEntry>()
+      const iterationBySha = new Map<string, number>()
+      for (const iter of iterations) {
+        const tip = iter.sourceRefCommit?.commitId?.toLowerCase()
+        if (tip && !iterationBySha.has(tip)) iterationBySha.set(tip, iter.id)
+        for (const entry of iter.commits ?? []) {
+          const sha = entry.commitId.toLowerCase()
+          if (!iterationBySha.has(sha)) iterationBySha.set(sha, iter.id)
+        }
+      }
       const incomplete = !iterations.length || iterations.some(entry => entry.hasMoreCommits || !entry.commits)
       if (!incomplete) {
         for (const iter of iterations) {
@@ -245,7 +255,7 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
         if (cursor) params.set('continuationToken', cursor)
         const raw = await api(`${path(item.number)}/commits?${params}`, undefined, undefined, page)
         for (const entry of unwrap(commitDetail, raw)) {
-          const parsed = commitEntry(entry)
+          const parsed = commitEntry(entry, iterationBySha.get(entry.commitId.toLowerCase()))
           if (!bySha.has(parsed.sha)) { bySha.set(parsed.sha, parsed); all.push(parsed) }
         }
         cursor = page.continuation || ''
