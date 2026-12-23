@@ -3,7 +3,7 @@ import type { ApprovalPrompt, Project, Snapshot, WorkItem } from '../../shared/m
 
 export type Page = 'desk' | 'rules' | 'repos'
 export type Scope = 'mine' | 'review' | 'tasks'
-export type Tab = 'summary' | 'comments' | 'checks' | 'approval' | 'chat' | 'changes'
+export type Tab = 'summary' | 'history' | 'comments' | 'checks' | 'approval' | 'chat' | 'changes'
 export type ApprovalPreview = ApprovalPrompt | 'checking'
 export type Overlay = { kind: 'details'; id: string; tab: Tab; approval?: ApprovalPreview } | { kind: 'project'; project?: Project }
   | { kind: 'history' | 'activity' | 'trees' | 'task' | 'credentials' } | null

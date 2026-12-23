@@ -1,8 +1,8 @@
-import { activeReviewRule, allowsWorkflow, canComment, canEdit, canReviewComment, isWork, jobNames, reviewToken, type Checkout, type Comment, type Project, type TaskRun, type WorkItem } from '../shared/model'
+import { activeReviewRule, allowsWorkflow, canComment, canEdit, canReviewComment, isWork, jobNames, legacyReviewEntry, reviewToken, type Checkout, type Comment, type CommitEntry, type Project, type TaskRun, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewPass, type ReviewReport } from '../shared/review'
 import type { Assistant, AssistantOutput } from './codex'
 import { Conversations, verifyLinkedTree } from './conversations'
-import { changedFiles, changesDigest, compare, fetchCommit, inspectTree, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
+import { cachedCommits, changedFiles, changesDigest, compare, fetchCommit, inspectTree, listCommits, prepareTree, previewChanges, remoteHead, revision, sourceFor, verifyChanges } from './git'
 import type { ClientFactory } from './providers'
 import { azureCooldown, initialize, prId } from './providers/api'
 import { assertHead, publishTree } from './publish'
@@ -33,6 +33,7 @@ function matchesWorkflow(job: TaskRun, item: WorkItem) {
 export class Worker {
   private active?: { job: string; controller: AbortController }
   private readonly loadingDetails = new Map<string, Promise<void>>()
+  private readonly loadingCommits = new Map<string, Promise<{ commits: CommitEntry[]; head: string; base: string; source: 'cache' | 'remote' | 'local' }>>()
   private draining?: Promise<void>
   private stopping = false
   constructor(readonly store: Store, readonly assistant: Assistant, readonly clientFor: ClientFactory, readonly conversations: Conversations,
@@ -73,6 +74,59 @@ export class Worker {
       latest.draft !== item.draft || latest.authorId !== item.authorId || repo.viewer !== project.viewer ||
       identity(repo, this.store.settings) !== identity(project, settings)) throw new InputError('PR 或账号已变化，请刷新后重试。', 409)
     if (latest.detailsDeferred) this.store.put('item', { ...latest, ...details, detailsDeferred: false })
+  }
+
+  async loadCommits(id: string, refresh = false) {
+    const key = `${id}:${refresh ? 'refresh' : 'read'}`
+    const pending = this.loadingCommits.get(key)
+    if (pending) return pending
+    const request = this.fetchCommits(id, refresh)
+    this.loadingCommits.set(key, request)
+    try { return await request } finally { this.loadingCommits.delete(key) }
+  }
+
+  private async fetchCommits(id: string, refresh: boolean): Promise<{ commits: CommitEntry[]; head: string; base: string; source: 'cache' | 'remote' | 'local' }> {
+    const item = this.store.get('item', id)
+    const project = item && this.store.get('project', item.project)
+    if (!item || isWork(item) || !project?.enabled || !allowsWorkflow(project, item.kind)) {
+      throw new InputError('请选择已启用仓库中的 PR 或本地评审。', 404)
+    }
+    if (!item.head || !item.base) return { commits: [], head: item.head, base: item.base, source: 'cache' }
+    const rangeKey = `${item.base}:${item.head}`
+    if (!refresh && item.commits && item.commitsHead === rangeKey) {
+      return { commits: item.commits, head: item.head, base: item.base, source: 'cache' }
+    }
+    let commits: CommitEntry[] | undefined
+    let source: 'remote' | 'local' = 'local'
+    let remoteError: unknown
+    const settings = this.store.settings
+    if (project.platform === 'local') {
+      commits = project.path ? await listCommits(project.path, item.base, item.head, item) : []
+    } else {
+      const client = this.clientFor(project, settings)
+      if (client.commits && !azureCooldown(project)) {
+        try {
+          commits = await client.commits(item)
+          source = 'remote'
+        } catch (error) {
+          remoteError = error
+        }
+      }
+      if (!commits) {
+        commits = await cachedCommits(this.store.home, project, item)
+        if (!commits) {
+          if (remoteError) throw remoteError
+          if (azureCooldown(project)) throw new InputError(`ADO 限流暂停中，${Math.ceil(azureCooldown(project) / 1000)} 秒后再试。`, 429)
+          throw new InputError('暂无法读取该 PR 的提交历史。')
+        }
+      }
+    }
+    const latest = this.store.get('item', id)
+    if (latest && latest.head === item.head && latest.base === item.base) {
+      const shouldCache = source === 'remote' || project.platform === 'local'
+      this.store.put('item', { ...latest, commits, ...(shouldCache ? { commitsHead: rangeKey } : {}) })
+    }
+    return { commits, head: item.head, base: item.base, source }
   }
 
   private async drain() {
@@ -213,9 +267,16 @@ export class Worker {
       const latest = this.store.get('item', item.id)
       if (latest?.lastJob === active.id && !latest.closed) this.store.put('item', { ...latest, note: name, ...(reports && { reviewReports: reports }) })
     }
+    const preservedHistory = reviewing ? (() => {
+      const history = [...(item.reviewHistory ?? [])]
+      const legacy = legacyReviewEntry(item, item.lastJob ? this.store.get('run', item.lastJob)?.finished : undefined)
+      if (legacy) history.push(legacy)
+      return history.length ? history.slice(-50) : undefined
+    })() : item.reviewHistory
+    if (reviewing) item.reviewHistory = preservedHistory
     this.store.put('run', active)
     this.store.put('item', { ...item, lastJob: job.id, state: 'running', note: active.stage,
-      ...(reviewing && { reviewed: undefined, summary: undefined, findings: undefined, reviewReports: undefined }) })
+      ...(reviewing && { reviewed: undefined, summary: undefined, findings: undefined, reviewReports: undefined, reviewHistory: preservedHistory }) })
     let tree: Checkout | undefined
     let ownedChanges = false
     try {
@@ -376,7 +437,7 @@ export class Worker {
         const result = await ask('review', false, job.input)
         assertCurrent()
         const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined
-        const outcome = await completeReview({ store: this.store, item, client, commenting, stage, assertCurrent, refresh: this.refresh, diff: patch, signal }, result, reports)
+        const outcome = await completeReview({ store: this.store, item, job, client, commenting, stage, assertCurrent, refresh: this.refresh, diff: patch, signal }, result, reports)
         assertCurrent()
         if (outcome.state === 'waiting') return wait(result, outcome.patch)
         return this.finish(job, outcome.state, outcome.note, { ...stats, ...outcome.patch })

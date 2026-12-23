@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, isWork, label, modeName, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type WorkItem } from '../../shared/model'
+import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, GitCommitHorizontal, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, RefreshCw, Search, Sparkles, UserRoundCheck } from 'lucide-react'
+import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, isWork, label, modeName, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
 import { reviewers, reviewerName, reviewFocus } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
@@ -234,15 +234,182 @@ function ReviewBreakdown({ item }: { item: WorkItem }) {
   </section>
 }
 
+function CommitLink({ item, sha }: { item: WorkItem; sha: string }) {
+  const url = commitUrl(item, sha)
+  const short = sha.slice(0, 8)
+  return url ? <a className="commit-sha" href={url} target="_blank" rel="noreferrer" title={sha}><code>{short}</code></a> : <code className="commit-sha" title={sha}>{short}</code>
+}
+
+function PrHistory({ item }: { item: WorkItem }) {
+  const { data, time } = useLive()
+  const project = findProject(data, item)
+  const rangeKey = `${item.base}:${item.head}`
+  const cached = item.commits && item.commitsHead === rangeKey ? item.commits : undefined
+  const [commits, setCommits] = useState<CommitEntry[] | undefined>(cached ?? item.commits)
+  const [source, setSource] = useState<'cache' | 'remote' | 'local' | undefined>(cached ? 'cache' : undefined)
+  const [loading, setLoading] = useState(false)
+  const [failure, setFailure] = useState('')
+  const rounds = reviewRounds(item, jobFor(data, item)?.finished)
+  const doneBefore = (index: number): ReviewHistoryEntry | undefined => {
+    for (let cursor = index - 1; cursor >= 0; cursor--) {
+      if (rounds[cursor].state === 'done') return rounds[cursor]
+    }
+    return undefined
+  }
+  const roundsBySha = new Map<string, number[]>()
+  for (const entry of rounds) {
+    if (!entry.head) continue
+    const key = entry.head.toLowerCase()
+    roundsBySha.set(key, [...(roundsBySha.get(key) ?? []), entry.round])
+  }
+
+  async function load(refresh = false) {
+    if (!project?.enabled || !item.head || !item.base) return
+    setLoading(true)
+    setFailure('')
+    try {
+      const result = await request<{ commits: CommitEntry[]; source: 'cache' | 'remote' | 'local' }>('pr-commits', { item: item.id, ...(refresh ? { refresh: true } : {}) })
+      setCommits(result.commits)
+      setSource(result.source)
+    } catch (error) {
+      setFailure(errorMessage(error))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    setCommits(cached ?? item.commits)
+    setFailure('')
+    if (cached) { setSource('cache'); return }
+    if (!project?.enabled || item.closed || !item.head || !item.base) return
+    let alive = true
+    setLoading(true)
+    request<{ commits: CommitEntry[]; source: 'cache' | 'remote' | 'local' }>('pr-commits', { item: item.id }).then(result => {
+      if (alive) { setCommits(result.commits); setSource(result.source); setFailure('') }
+    }).catch(error => {
+      if (alive) setFailure(errorMessage(error))
+    }).finally(() => {
+      if (alive) setLoading(false)
+    })
+    return () => { alive = false }
+  }, [item.id, item.head, item.base, item.commitsHead, item.closed, project?.enabled])
+
+  return <div className="live-report pr-history">
+    <section className="history-section" aria-label="Review 轮次历史">
+      <div className="history-section-head">
+        <h3><Sparkles size={16} />Review 轮次历史 <span>{rounds.length} 轮</span></h3>
+      </div>
+      {!rounds.length ? <p className="subtle">尚未完成任何评审轮次。</p> : <div className="round-list">
+        {[...rounds].reverse().map((entry, reversedIndex) => {
+          const index = rounds.length - 1 - reversedIndex
+          const previous = entry.state === 'done' ? doneBefore(index) : undefined
+          const delta = previous ? compareFindings(previous.findings, entry.findings) : undefined
+          return <article key={`${entry.round}-${entry.job || entry.finished}`} className={`round-card ${entry.state}`}>
+            <div className="round-head">
+              <strong className="round-badge">第 {entry.round} 轮</strong>
+              <span className={`round-status ${entry.state === 'failed' ? 'failed' : entry.findings.length ? 'warn' : 'ok'}`}>
+                {entry.state === 'failed' ? '评审失败' : entry.findings.length ? `${entry.findings.length} 条建议` : '无发现'}
+              </span>
+              {entry.automatic !== undefined && <span className="round-tag">{entry.automatic ? '自动' : '手动'}</span>}
+              {entry.state === 'done' && entry.findings.length > 0 && entry.published !== undefined && <span className="round-tag">{entry.published ? '已发布评论' : '仅本地'}</span>}
+              <time title={new Date(entry.finished).toLocaleString()}>{timeAgo(entry.finished, time)}</time>
+            </div>
+            <div className="round-range">
+              <GitCommitHorizontal size={14} />
+              {entry.previousHead ? <><CommitLink item={item} sha={entry.previousHead} /><ArrowRight size={12} /><CommitLink item={item} sha={entry.head} /></>
+                : <CommitLink item={item} sha={entry.head} />}
+              {entry.note && <span className="subtle">· {entry.note}</span>}
+            </div>
+            {delta && <div className="round-delta">
+              <span className="delta-pill fixed">已修复 {delta.fixed.length}</span>
+              <span className="delta-pill open">仍存在 {delta.open.length}</span>
+              <span className="delta-pill added">新增 {delta.added.length}</span>
+            </div>}
+            {!!entry.reports?.length && <div className="round-models">
+              {entry.reports.map(report => <span key={report.reviewer} className={`round-model ${report.state}`} title={`${reviewers[report.reviewer].engine} · ${report.model}`}>
+                {reviewerName(report)}：{report.state === 'failed' ? '失败' : report.count ? `${report.count} 条` : '无发现'}
+              </span>)}
+            </div>}
+            {entry.summary && <p className="round-summary">{entry.summary}</p>}
+            {!!entry.findings.length && <details className="round-findings" open={reversedIndex === 0}>
+              <summary><ChevronDown size={14} />本轮建议（{entry.findings.length}）</summary>
+              <div className="round-finding-items">
+                {entry.findings.map((finding, findingIndex) => <div className="round-finding-row" key={findingIndex}>
+                  <span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span>
+                  <code>{finding.file}:{finding.line}</code>
+                  <span>{finding.text}</span>
+                </div>)}
+              </div>
+            </details>}
+            {!!delta?.fixed.length && <details className="round-findings fixed-findings">
+              <summary><ChevronDown size={14} />较上一轮已修复（{delta.fixed.length}）</summary>
+              <div className="round-finding-items">
+                {delta.fixed.map((finding, findingIndex) => <div className="round-finding-row" key={findingIndex}>
+                  <span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span>
+                  <code>{finding.file}:{finding.line}</code>
+                  <span>{finding.text}</span>
+                </div>)}
+              </div>
+            </details>}
+          </article>
+        })}
+      </div>}
+    </section>
+
+    <section className="history-section" aria-label="Commit 历史">
+      <div className="history-section-head">
+        <h3><GitCommitHorizontal size={16} />Commit 历史 <span>{commits ? `${commits.length} 个提交` : loading ? '加载中…' : ''}</span></h3>
+        {project?.enabled && !item.closed && <button className="link small-refresh" disabled={loading} onClick={() => void load(true)}>
+          <RefreshCw size={13} className={loading ? 'spin' : ''} />刷新
+        </button>}
+      </div>
+      {source === 'local' && item.platform === 'azure' && <p className="subtle">当前展示本地 Git 缓存提交（未包含 ADO 迭代编号）。</p>}
+      {failure && <div role="alert" className="sync-error">{failure}</div>}
+      {loading && !commits && <div role="status" className="info-strip"><LoaderCircle className="spin" size={15} />正在读取 Commit 历史…</div>}
+      {commits && (!commits.length ? <p className="subtle">当前没有可展示的提交记录。</p> : <div className="commit-list">
+        {[...commits].reverse().map(entry => {
+          const matchedRounds = roundsBySha.get(entry.sha.toLowerCase())
+          return <article className="commit-row" key={entry.sha}>
+            <div className="commit-main">
+              <div className="commit-top">
+                {entry.iteration != null && <span className="iteration-badge">Iter #{entry.iteration}</span>}
+                {entry.url ? <a className="commit-sha" href={entry.url} target="_blank" rel="noreferrer" title={entry.sha}><code>{entry.sha.slice(0, 8)}</code></a>
+                  : <code className="commit-sha" title={entry.sha}>{entry.sha.slice(0, 8)}</code>}
+                {matchedRounds?.map(round => <span key={round} className="commit-review-tag">第 {round} 轮评审</span>)}
+                <time title={entry.date ? new Date(entry.date).toLocaleString() : ''}>{entry.date ? timeAgo(entry.date, time) : '—'}</time>
+              </div>
+              <p className="commit-title">{entry.title}</p>
+              <small className="commit-author">{entry.author}</small>
+            </div>
+          </article>
+        })}
+      </div>)}
+    </section>
+  </div>
+}
+
 function Summary({ item }: { item: WorkItem }) {
   const { data, open } = useLive()
   const tree = linkedTree(data, item)
   const linked = data.items.find(entry => entry.id === item.linked)
+  const rounds = reviewRounds(item, jobFor(data, item)?.finished)
+  const lastDone = [...rounds].reverse().find(entry => entry.state === 'done')
+  const prevDone = lastDone ? [...rounds].slice(0, rounds.indexOf(lastDone)).reverse().find(entry => entry.state === 'done') : undefined
+  const delta = lastDone && prevDone ? compareFindings(prevDone.findings, lastDone.findings) : undefined
   return <div className="live-report">
     {item.kind === 'review' && <AuthorReview item={item} detail />}
     <JobControls item={item} />
     <PublishLocal item={item} />
     <ManualVote item={item} />
+    {!isWork(item) && <div className="history-banner">
+      <div className="history-banner-copy">
+        <strong><History size={14} />{rounds.length ? `已评审 ${rounds.length} 轮` : 'Commit 与评审历史'}</strong>
+        {delta && <span className="history-banner-delta">较上一轮：已修复 {delta.fixed.length} · 仍存在 {delta.open.length} · 新增 {delta.added.length}</span>}
+        {!delta && item.commits?.length ? <span className="subtle">{item.commits.length} 个 Commit</span> : null}
+      </div>
+      <button className="link" onClick={() => open(item, 'history')}>查看历史<ArrowRight size={14} /></button>
+    </div>}
     <div className="detail-binding">
       {linked && <button className="link" onClick={() => open(linked)}>{label(linked)}<ArrowRight size={14} /></button>}
       {tree && <button className="link" onClick={() => open(item, 'changes')}><GitBranch size={14} />{tree.readOnly ? '只读快照' : '独立工作树'} · {tree.sha.slice(0, 8)}<ArrowRight size={14} /></button>}
@@ -318,9 +485,11 @@ export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; app
   }, [item.id, item.head, item.base, item.detailsDeferred, item.closed, project?.enabled])
   const hasTree = !!linkedTree(data, item)
   const remote = !isWork(item) && item.platform !== 'local'
+  const rounds = reviewRounds(item, jobFor(data, item)?.finished).length
   const title = project?.slug || item.area || '等待关联'
   const panels = [
     { id: 'summary', name: isWork(item) ? '任务详情' : '概览', icon: CodeXml },
+    ...(!isWork(item) ? [{ id: 'history', name: rounds ? `历史 · ${rounds}轮` : '历史', icon: GitCommitHorizontal }] : []),
     ...(remote ? [{ id: 'comments', name: `评论 ${item.detailsDeferred ? '…' : item.comments.length}`, icon: MessageSquare }, { id: 'checks', name: '检查', icon: buildStatus(item.checks) === 'failed' ? CircleAlert : CheckCheck }, { id: 'approval', name: `审批 ${item.approvals.length}`, icon: UserRoundCheck }] : []),
     ...(hasTree || tab === 'changes' ? [{ id: 'changes', name: '工作树', icon: GitBranch }] : []),
     { id: 'chat', name: 'Codex 对话', icon: Sparkles },
@@ -332,12 +501,13 @@ export function Details({ item, tab, approval }: { item: WorkItem; tab: Tab; app
     </div>
     <div className="detail-tabs" role="group" aria-label="工作项详情">{panels.map(({ id, name, icon: Icon }) => <button key={id} aria-pressed={tab === id} className={`${tab === id ? 'active' : ''} ${id === 'checks' && buildStatus(item.checks) === 'failed' ? 'failed' : ''}`} onClick={() => open(item, id as Tab)}><Icon size={14} />{name}</button>)}</div>
     <AccessNote item={item} />
-    {item.detailsDeferred && tab !== 'changes' ? <div className="drawer-body">
+    {item.detailsDeferred && tab !== 'changes' && tab !== 'history' ? <div className="drawer-body">
       {item.closed || !project?.enabled ? <Empty title="已关闭或暂停，详情未加载" /> : loadError
         ? <div role="alert" className="sync-error">{loadError}</div>
         : <div role="status" className="info-strip"><LoaderCircle className="spin" />正在加载 PR 详情、评论和检查…</div>}
     </div> : tab === 'chat' ? <Chat item={item} /> : <div key={tab} className="drawer-body">
       {tab === 'summary' && <Summary item={item} />}
+      {tab === 'history' && <PrHistory item={item} />}
       {tab === 'comments' && <Comments item={item} />}
       {tab === 'checks' && <Checks item={item} />}
       {tab === 'approval' && <>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, UserRoundCheck } from 'lucide-react'
-import { batchApprovalBlocker, buildStatus, canReviewComment, currentReview, needsApproval, platformName, type ApprovalPrompt, type WorkItem } from '../../shared/model'
+import { batchApprovalBlocker, buildStatus, canReviewComment, currentReview, needsApproval, platformName, reviewRounds, type ApprovalPrompt, type WorkItem } from '../../shared/model'
 import { ApprovalBadge } from '../ApprovalBadge'
 import { BuildState, Dialog } from '../ui'
 import { Pill } from './Common'
@@ -139,12 +139,14 @@ export function ApprovalShortcut({ item, hero }: { item: WorkItem; hero?: boolea
 }
 
 export function ReviewStatus({ item }: { item: WorkItem }) {
-  if (needsApproval(item)) return <ApprovalShortcut item={item} />
+  const rounds = reviewRounds(item).length
+  if (needsApproval(item)) return <div className="review-signals"><ApprovalShortcut item={item} />{rounds > 0 && <span className="round-count-tag">第 {rounds} 轮</span>}</div>
   const approved = item.kind === 'review' && item.platform !== 'local' && !item.closed && !item.draft && item.myApproval === 'approved'
   const reports = item.reviewReports
   return <div className="review-signals"><Pill item={item} />
     {reports && item.state === 'running' ? <span className="approval-tag">已返回 {reports.filter(report => report.state !== 'running').length}/{reports.length}</span>
-      : approved && <span className="approval-tag ok"><Check size={12} />Approved</span>}
+      : approved ? <span className="approval-tag ok"><Check size={12} />Approved{rounds > 0 ? ` · 第 ${rounds} 轮` : ''}</span>
+      : rounds > 0 && <span className="round-count-tag">第 {rounds} 轮</span>}
   </div>
 }
 

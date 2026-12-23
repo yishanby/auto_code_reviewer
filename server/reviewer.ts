@@ -1,4 +1,4 @@
-import { autoReviews, recentReviewActivity, reviewBlocker, reviewToken, reviewWindowDays, type Settings, type WorkItem } from '../shared/model'
+import { autoReviews, legacyReviewEntry, recentReviewActivity, reviewBlocker, reviewToken, reviewWindowDays, type ReviewHistoryEntry, type Settings, type TaskRun, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewReport } from '../shared/review'
 import type { AssistantOutput } from './codex'
 import type { PlatformClient } from './providers/api'
@@ -59,6 +59,7 @@ function reviewComments(output: AssistantOutput, diff: string) {
 interface ReviewContext {
   store: Store
   item: WorkItem
+  job?: Pick<TaskRun, 'id' | 'automatic'>
   client?: Pick<PlatformClient, 'checkHead' | 'review' | 'waitForQuota'>
   diff?: string
   signal?: AbortSignal
@@ -68,14 +69,33 @@ interface ReviewContext {
   refresh: () => void
 }
 
-export async function completeReview({ store, item, client, commenting, stage, assertCurrent, refresh, diff = '', signal }: ReviewContext,
+function appendHistory(store: Store, item: WorkItem, entry: Omit<ReviewHistoryEntry, 'round' | 'previousHead'>): ReviewHistoryEntry[] {
+  const history = [...(item.reviewHistory ?? [])]
+  const legacy = legacyReviewEntry(item, item.lastJob ? store.get('run', item.lastJob)?.finished : undefined)
+  if (legacy) history.push(legacy)
+  const previousDone = [...history].reverse().find(record => record.state === 'done')
+  const round = Math.max((history.at(-1)?.round ?? 0) + 1, history.length ? 0 : (item.reviewRound ?? 0) + 1)
+  history.push({
+    ...entry,
+    round,
+    previousHead: previousDone && previousDone.head && previousDone.head !== entry.head ? previousDone.head : undefined,
+  })
+  return history.slice(-50)
+}
+
+export async function completeReview({ store, item, job, client, commenting, stage, assertCurrent, refresh, diff = '', signal }: ReviewContext,
   result: AssistantOutput, reports?: ReviewReport[]) {
   if (item.kind !== 'review') throw new Error('只能评审他人 PR 或本地变更。')
+  const token = reviewToken(item)
   const patch = { reviewReports: reports, findings: result.findings }
   const failures = reports?.filter(report => report.state === 'failed')
   if (failures?.length) {
     const note = `${failures.map(reviewerName).join('、')} 评审失败，未发布或生成待批准标识。${failures[0].summary}`
-    return { state: 'failed' as const, note, patch }
+    const reviewHistory = appendHistory(store, item, {
+      token, head: item.head, base: item.base, finished: Date.now(), state: 'failed', note,
+      summary: result.summary, findings: result.findings, reports, published: false, automatic: job?.automatic, job: job?.id,
+    })
+    return { state: 'failed' as const, note, patch: { ...patch, reviewHistory } }
   }
   async function verifyHead() {
     if (!client) return
@@ -95,7 +115,7 @@ export async function completeReview({ store, item, client, commenting, stage, a
   if (result.question) return { state: 'waiting' as const, patch }
   const summary = [result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n')
   store.message(item.session, 'codex', summary, item.head)
-  const token = reviewToken(item)
+  let published = false
   if (client && commenting && result.findings.length) {
     const comments = reviewComments(result, diff)
     // Keep the old revision receipt so a previously published summary is never replayed as individual threads.
@@ -104,7 +124,12 @@ export async function completeReview({ store, item, client, commenting, stage, a
     const previous = store.get('publication', id)
     const plan = hash(JSON.stringify(comments))
     if (previous?.state === 'sent') {
-      return { state: 'done' as const, note: '本版本已有评审评论，未重复发布', patch: { ...patch, reviewed: token, summary: result.summary } }
+      const note = '本版本已有评审评论，未重复发布'
+      const reviewHistory = appendHistory(store, item, {
+        token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
+        summary: result.summary, findings: result.findings, reports, published: true, automatic: job?.automatic, job: job?.id,
+      })
+      return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary, reviewHistory } }
     }
     if (previous && previous.plan !== plan) throw new Error('上次发布结果未确认或评审内容已变化，请先核对平台评论。')
     for (const [index, { body, location }] of comments.entries()) {
@@ -119,7 +144,12 @@ export async function completeReview({ store, item, client, commenting, stage, a
       assertCurrent()
     }
     store.put('publication', { id, state: 'sent' })
+    published = true
   }
   const note = result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings'
-  return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary } }
+  const reviewHistory = appendHistory(store, item, {
+    token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
+    summary: result.summary, findings: result.findings, reports, published, automatic: job?.automatic, job: job?.id,
+  })
+  return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary, reviewHistory } }
 }

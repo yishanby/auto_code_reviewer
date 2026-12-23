@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import { github } from '../server/providers/github'
 import { azure } from '../server/providers/azure'
 import { defaults } from '../server/store'
+import { Service } from '../server/service'
 import { buildStatus, visibleInReviewList } from '../shared/model'
 import { repositorySlug } from '../shared/repository'
-import { project, review } from './support'
+import { project, review, testStore } from './support'
 import { identity, validIdentity } from '../server/auth'
 import { githubAccounts, githubAccountAuthorization } from '../server/githubAccounts'
 import { transport, type Transport } from '../server/providers/api'
@@ -512,4 +513,72 @@ test('GitHub extracts failed check run HTML text and annotations and forwards th
   })
   assert.match(prompt, /tools\/app\/package-lock\.json/)
   assert.doesNotMatch(prompt, /verbose passing text/)
+})
+
+test('Azure and GitHub providers load PR commit history with iteration numbers and worker caches by base:head', async t => {
+  const adoRepo = project({ platform: 'azure', slug: 'org/team/repo' })
+  const adoItem = review(adoRepo, {
+    number: 42,
+    url: 'https://dev.azure.com/org/team/_git/repo/pullrequest/42',
+    base: 'a'.repeat(40),
+    head: 'c'.repeat(40),
+  })
+  let adoCalls = 0
+  const adoClient = azure(adoRepo, settings, async path => {
+    adoCalls++
+    assert.match(path, /\/pullrequests\/42\/iterations\?includeCommits=true&api-version=7\.1$/)
+    return {
+      value: [
+        {
+          id: 1,
+          commits: [
+            { commitId: 'b'.repeat(40), comment: 'Second commit\nbody', author: { name: 'Alice', date: '2026-12-20T02:00:00Z' } },
+            { commitId: '1'.repeat(40), comment: 'First commit', author: { name: 'Alice', date: '2026-12-20T01:00:00Z' } },
+          ],
+        },
+        {
+          id: 2,
+          commits: [
+            { commitId: 'c'.repeat(40), comment: 'Address review', committer: { name: 'Alice', date: '2026-12-21T03:00:00Z' } },
+          ],
+        },
+      ],
+    }
+  })
+  const store = testStore(t)
+  store.put('project', adoRepo)
+  store.put('item', adoItem)
+  const service = new Service(store, () => adoClient)
+  const first = await service.worker.loadCommits(adoItem.id)
+  assert.equal(first.source, 'remote')
+  assert.equal(adoCalls, 1)
+  assert.deepEqual(first.commits.map(c => [c.sha[0], c.iteration, c.title]), [
+    ['1', 1, 'First commit'],
+    ['b', 1, 'Second commit'],
+    ['c', 2, 'Address review'],
+  ])
+  assert.equal(first.commits[2].url, `https://dev.azure.com/org/team/_git/repo/commit/${'c'.repeat(40)}`)
+
+  // Second read hits cache with zero extra ADO calls.
+  const second = await service.worker.loadCommits(adoItem.id)
+  assert.equal(second.source, 'cache')
+  assert.equal(adoCalls, 1)
+  assert.equal(second.commits.length, 3)
+
+  // GitHub commit history pagination and URL formatting.
+  const ghItem = review(githubRepo, { number: 7, url: 'https://github.com/acme/repo/pull/7', base: 'a'.repeat(40), head: 'd'.repeat(40) })
+  const ghClient = github(githubRepo, settings, async path => {
+    assert.match(path, /\/pulls\/7\/commits\?per_page=100&page=1$/)
+    return [{
+      sha: 'd'.repeat(40),
+      html_url: `https://github.com/acme/repo/commit/${'d'.repeat(40)}`,
+      author: { login: 'octo' },
+      commit: { message: 'Fix race condition\n\ndetails', author: { name: 'Octocat', date: '2026-12-22T05:00:00Z' } },
+    }]
+  })
+  const ghCommits = await ghClient.commits!(ghItem)
+  assert.equal(ghCommits.length, 1)
+  assert.equal(ghCommits[0].title, 'Fix race condition')
+  assert.equal(ghCommits[0].author, 'Octocat')
+  assert.equal(ghCommits[0].url, `https://github.com/acme/repo/commit/${'d'.repeat(40)}`)
 })

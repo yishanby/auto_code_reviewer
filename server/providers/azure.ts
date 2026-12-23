@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { allowsWorkflow, autoReviews, type Build, type Project, type Settings, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, autoReviews, commitUrl, type Build, type CommitEntry, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { azureCooldown, date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { hash, InputError, messageOf } from '../system'
 
@@ -11,6 +11,17 @@ const directoryUser = z.object({
   properties: z.object({ Account: field, Mail: field }),
 })
 const commit = z.object({ commitId: z.string() })
+const commitDetail = z.object({
+  commitId: z.string(),
+  comment: z.string().nullish(),
+  author: z.object({ name: z.string().optional(), date: z.string().optional() }).nullish(),
+  committer: z.object({ name: z.string().optional(), date: z.string().optional() }).nullish(),
+})
+const iterationSchema = z.object({
+  id: z.number().int().positive(),
+  hasMoreCommits: z.boolean().optional(),
+  commits: z.array(commitDetail).optional(),
+})
 const pull = z.object({
   pullRequestId: z.number().int().positive(), status: z.string(), title: z.string(), description: z.string().nullish(),
   createdBy: user, reviewers: z.array(user).default([]), creationDate: z.string(), isDraft: z.boolean().optional(),
@@ -194,6 +205,52 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
         cursor = page.continuation || ''
       } while (cursor)
       return latest
+    },
+    async commits(item, signal) {
+      await waitForAzureQuota(signal)
+      const commitEntry = (entry: z.infer<typeof commitDetail>, iteration?: number): CommitEntry => {
+        const sha = entry.commitId.toLowerCase()
+        const title = description((entry.comment || '').split(/\r?\n/)[0] || '(no message)').slice(0, 300)
+        return {
+          sha,
+          author: description(entry.author?.name || entry.committer?.name || 'unknown').slice(0, 120),
+          date: date(entry.committer?.date || entry.author?.date),
+          title,
+          iteration,
+          url: commitUrl(item, sha),
+        }
+      }
+      const iterations = unwrap(iterationSchema, await request(`${path(item.number)}/iterations?includeCommits=true`))
+        .sort((left, right) => left.id - right.id)
+      const bySha = new Map<string, CommitEntry>()
+      const incomplete = !iterations.length || iterations.some(entry => entry.hasMoreCommits || !entry.commits)
+      if (!incomplete) {
+        for (const iter of iterations) {
+          for (const entry of [...(iter.commits ?? [])].reverse()) {
+            const parsed = commitEntry(entry, iter.id)
+            if (!bySha.has(parsed.sha)) bySha.set(parsed.sha, parsed)
+          }
+        }
+        return [...bySha.values()]
+      }
+      const seen = new Set<string>()
+      const all: CommitEntry[] = []
+      let cursor = ''
+      do {
+        if (seen.has(cursor) || seen.size >= 10) break
+        seen.add(cursor)
+        await waitForAzureQuota(signal)
+        const page: { continuation?: string } = {}
+        const params = new URLSearchParams({ '$top': '100', 'api-version': '7.1' })
+        if (cursor) params.set('continuationToken', cursor)
+        const raw = await api(`${path(item.number)}/commits?${params}`, undefined, undefined, page)
+        for (const entry of unwrap(commitDetail, raw)) {
+          const parsed = commitEntry(entry)
+          if (!bySha.has(parsed.sha)) { bySha.set(parsed.sha, parsed); all.push(parsed) }
+        }
+        cursor = page.continuation || ''
+      } while (cursor)
+      return all.reverse()
     },
     async resolveReviewAuthor(email) {
       const path = `/${organization}/_apis/identities?searchFilter=MailAddress&filterValue=${encodeURIComponent(email)}&queryMembership=None&api-version=7.1`

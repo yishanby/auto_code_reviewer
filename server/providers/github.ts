@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { allowsWorkflow, type Build, type Check, type Comment, type Project, type Settings, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, commitUrl, type Build, type Check, type Comment, type CommitEntry, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { InputError, messageOf } from '../system'
 import { identity } from '../auth'
@@ -67,6 +67,16 @@ const graph = z.object({ data: z.object({ viewer: z.object({ login: z.string() }
 const issuesSchema = z.array(z.object({
   number: z.number().int().positive(), title: z.string(), body: optional, html_url: z.string(), updated_at: z.string(),
   user: author, pull_request: z.unknown().optional(),
+}))
+const githubCommitSchema = z.array(z.object({
+  sha: z.string(),
+  html_url: optional,
+  author,
+  commit: z.object({
+    message: z.string(),
+    author: z.object({ name: optional, date: optional }).nullish(),
+    committer: z.object({ name: optional, date: optional }).nullish(),
+  }),
 }))
 
 function stripMarkup(raw?: string | null) {
@@ -184,6 +194,27 @@ export function github(project: Project, settings: Settings, api: Transport = tr
         after = next
       }
       throw new Error('GitHub 提交分页不完整。')
+    },
+    async commits(item) {
+      const entries: CommitEntry[] = []
+      const seen = new Set<string>()
+      for (let page = 1; page <= 3; page++) {
+        const rows = githubCommitSchema.parse(await api(`${root}/pulls/${item.number}/commits?per_page=100&page=${page}`))
+        for (const row of rows) {
+          const sha = row.sha.toLowerCase()
+          if (seen.has(sha)) continue
+          seen.add(sha)
+          entries.push({
+            sha,
+            author: description(row.commit.author?.name || row.author?.login || row.commit.committer?.name || 'unknown').slice(0, 120),
+            date: date(row.commit.committer?.date || row.commit.author?.date || undefined),
+            title: description((row.commit.message || '').split(/\r?\n/)[0] || '(no message)').slice(0, 300),
+            url: webLink(row.html_url) || commitUrl(item, sha),
+          })
+        }
+        if (rows.length < 100) break
+      }
+      return entries
     },
     async sync() {
       const prs: WorkItem[] = []

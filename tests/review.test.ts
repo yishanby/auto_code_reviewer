@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { currentReview, needsApproval, noFindings, reviewToken } from '../shared/model'
+import { compareFindings, currentReview, needsApproval, noFindings, reviewRounds, reviewToken } from '../shared/model'
 import { defaultPasses, planIssue, reviewFocus, type ReviewReport } from '../shared/review'
 import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/claude'
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
+import { ingestPr } from '../server/reconcile'
 import { reviewPanel } from '../server/review'
 import { completeReview } from '../server/reviewer'
 import { hash } from '../server/system'
@@ -189,4 +190,59 @@ test('failed, incomplete and waiting review panels never unlock the clean-review
   }
   assert.equal(noFindings({ ...item, reviewReports: [{ ...reports[0], count: 1 }] }), false)
   assert.equal(needsApproval({ ...item, reviewReports: [reports[0]] }), true)
+})
+
+test('multi-round review history persists across commits, records failures and compares findings', async t => {
+  const store = testStore(t)
+  const repo = project()
+  store.put('project', repo)
+  const head1 = '1'.repeat(40)
+  const head2 = '2'.repeat(40)
+  const f1 = { file: 'src/a.ts', line: 10, priority: 'P1' as const, text: 'Null dereference on user' }
+  const f2 = { file: 'src/b.ts', line: 20, priority: 'P2' as const, text: 'Missing retry backoff' }
+  const f3 = { file: 'src/c.ts', line: 5, priority: 'P3' as const, text: 'Unbounded cache growth' }
+  const pr1 = review(repo, { head: head1, findings: [f1, f2], reviewed: `${head1}:main`, summary: 'Legacy round 1', state: 'done', note: '2 条评审建议' })
+  store.put('item', pr1)
+
+  // Legacy already-reviewed PR surfaces its round even before a new commit arrives.
+  assert.equal(reviewRounds(pr1).length, 1)
+  assert.equal(reviewRounds(pr1)[0].head, head1)
+
+  // New commit triggers ingestPr: legacy round is preserved in reviewHistory while current findings reset.
+  const pr2Remote = review(repo, { head: head2 })
+  ingestPr(store, pr2Remote, repo)
+  const afterUpdate = store.get('item', pr1.id)!
+  assert.equal(afterUpdate.findings, undefined)
+  assert.equal(afterUpdate.reviewHistory?.length, 1)
+  assert.equal(afterUpdate.reviewHistory![0].head, head1)
+  assert.equal(afterUpdate.reviewHistory![0].findings.length, 2)
+
+  // A failed round on head2 is recorded without corrupting previousHead for the subsequent completed round.
+  const failed = await completeReview(
+    { store, item: afterUpdate, job: { id: 'job-fail', automatic: true }, commenting: false, stage() {}, assertCurrent() {}, refresh() {} },
+    answer(), [{ ...defaultPasses[0], state: 'failed', summary: 'Timeout', count: 0 }],
+  )
+  assert.equal(failed.state, 'failed')
+  assert.equal(failed.patch.reviewHistory?.length, 2)
+  assert.equal(failed.patch.reviewHistory![1].state, 'failed')
+  assert.equal(failed.patch.reviewHistory![1].previousHead, head1)
+  const afterFail = { ...afterUpdate, ...failed.patch }
+
+  // Round 3 succeeds on head2: f1 fixed, f2 still open, f3 newly added.
+  const completed = await completeReview(
+    { store, item: afterFail, job: { id: 'job-ok', automatic: false }, commenting: false, stage() {}, assertCurrent() {}, refresh() {} },
+    answer({ summary: 'Round 2 done', findings: [f2, f3] }), [{ ...defaultPasses[0], state: 'done', summary: 'Checked', count: 2 }],
+  )
+  assert.equal(completed.state, 'done')
+  const history = completed.patch.reviewHistory!
+  assert.equal(history.length, 3)
+  assert.equal(history[2].round, 3)
+  assert.equal(history[2].previousHead, head1)
+  assert.equal(history[2].head, head2)
+  assert.equal(history[2].automatic, false)
+
+  const delta = compareFindings(history[0].findings, history[2].findings)
+  assert.deepEqual(delta.fixed.map(f => f.file), ['src/a.ts'])
+  assert.deepEqual(delta.open.map(f => f.file), ['src/b.ts'])
+  assert.deepEqual(delta.added.map(f => f.file), ['src/c.ts'])
 })

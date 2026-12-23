@@ -109,6 +109,32 @@ export interface Finding {
   reviewers?: Reviewer[]
 }
 
+export interface CommitEntry {
+  sha: string
+  author: string
+  date: number
+  title: string
+  iteration?: number
+  url?: string
+}
+
+export interface ReviewHistoryEntry {
+  round: number
+  token: string
+  head: string
+  previousHead?: string
+  base: string
+  finished: number
+  state: 'done' | 'failed'
+  note: string
+  summary?: string
+  findings: Finding[]
+  reports?: ReviewReport[]
+  published?: boolean
+  automatic?: boolean
+  job?: string
+}
+
 export interface WorkItem {
   id: string
   session: string
@@ -156,6 +182,9 @@ export interface WorkItem {
   reviewed?: string
   reviewRound?: number
   reviewReports?: ReviewReport[]
+  reviewHistory?: ReviewHistoryEntry[]
+  commits?: CommitEntry[]
+  commitsHead?: string
   summary?: string
   findings?: Finding[]
   lastJob?: string
@@ -388,4 +417,63 @@ export interface ApprovalPrompt {
   job?: string
   actor: string
   expires: number
+}
+
+export function commitUrl(item: Pick<WorkItem, 'platform' | 'url'>, sha: string) {
+  if (!item.url || !/^[0-9a-f]{40,64}$/i.test(sha)) return undefined
+  if (item.platform === 'github') return item.url.replace(/\/pull\/\d+(?:\/.*)?$/i, `/commit/${sha}`)
+  if (item.platform === 'azure') return item.url.replace(/\/pullrequest\/\d+(?:\/.*)?$/i, `/commit/${sha}`)
+  return undefined
+}
+
+export function legacyReviewEntry(item: WorkItem, finished?: number): ReviewHistoryEntry | undefined {
+  if (!item.reviewed || !Array.isArray(item.findings)) return undefined
+  const existing = item.reviewHistory ?? []
+  if (existing.some(entry => entry.token === item.reviewed && (!item.lastJob || entry.job === item.lastJob || !entry.job))) return undefined
+  return {
+    round: Math.max((existing.at(-1)?.round ?? 0) + 1, (item.reviewRound ?? 0) + 1),
+    token: item.reviewed,
+    head: item.head,
+    base: item.base,
+    finished: finished ?? item.updated ?? Date.now(),
+    state: 'done',
+    note: item.note || (item.findings.length ? `${item.findings.length} 条评审建议` : 'No findings'),
+    summary: item.summary,
+    findings: item.findings,
+    reports: item.reviewReports,
+    job: item.lastJob,
+  }
+}
+
+export function reviewRounds(item: WorkItem, finishedFallback?: number): ReviewHistoryEntry[] {
+  const history = item.reviewHistory ? [...item.reviewHistory] : []
+  const legacy = legacyReviewEntry(item, finishedFallback)
+  if (legacy) history.push(legacy)
+  return history
+}
+
+const normalizeFindingText = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
+const normalizeFindingFile = (value: string) => value.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase()
+
+function sameFinding(left: Finding, right: Finding) {
+  if (normalizeFindingFile(left.file) !== normalizeFindingFile(right.file)) return false
+  if (normalizeFindingText(left.text) === normalizeFindingText(right.text)) return true
+  return left.priority === right.priority && Math.abs(left.line - right.line) <= 2
+}
+
+export function compareFindings(previous: Finding[], current: Finding[]) {
+  const matchedPrevious = new Set<number>()
+  const open: Finding[] = []
+  const added: Finding[] = []
+  for (const finding of current) {
+    const match = previous.findIndex((prior, priorIndex) => !matchedPrevious.has(priorIndex) && sameFinding(prior, finding))
+    if (match >= 0) {
+      matchedPrevious.add(match)
+      open.push(finding)
+    } else {
+      added.push(finding)
+    }
+  }
+  const fixed = previous.filter((_, index) => !matchedPrevious.has(index))
+  return { fixed, open, added }
 }

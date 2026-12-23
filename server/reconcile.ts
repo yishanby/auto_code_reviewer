@@ -1,4 +1,4 @@
-import { allowsWorkflow, canEdit, isWork, label, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canEdit, isWork, label, legacyReviewEntry, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
 import { queueMaintenance } from './ownPr'
 import { queueReview, reviewSkipReason } from './reviewer'
 import type { Feed } from './providers/api'
@@ -6,6 +6,7 @@ import { InputError } from './system'
 import { Store } from './store'
 
 const same = (left?: string, right?: string) => !!left && left.toLowerCase() === right?.toLowerCase()
+const itemKindMatchesReview = (item: WorkItem) => item.kind === 'review'
 
 function mergeComments(item: WorkItem, previous?: WorkItem) {
   if (!previous) return item.comments
@@ -27,10 +28,18 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
   if (!allowsWorkflow(project, remote.kind)) return
   const previous = store.get('item', remote.id)
   const changed = !previous || reviewToken(previous) !== reviewToken(remote) || previous.kind !== remote.kind
+  const previousHistory = previous ? [...(previous.reviewHistory ?? [])] : undefined
+  if (changed && previous && itemKindMatchesReview(previous)) {
+    const legacy = legacyReviewEntry(previous, previous.lastJob ? store.get('run', previous.lastJob)?.finished : undefined)
+    if (legacy) previousHistory?.push(legacy)
+  }
   const item: WorkItem = {
     ...remote, session: previous?.session ?? remote.session, linked: previous?.linked ?? remote.linked,
     state: previous?.state ?? 'idle', note: previous?.note ?? '', reviewed: previous?.reviewed, lastJob: previous?.lastJob,
     reviewReports: previous?.reviewReports, reviewRound: previous?.reviewRound,
+    reviewHistory: previousHistory?.length ? previousHistory.slice(-50) : undefined,
+    commits: changed ? undefined : previous?.commits,
+    commitsHead: changed ? undefined : previous?.commitsHead,
     question: previous?.question, choices: previous?.choices, summary: previous?.summary, findings: previous?.findings,
     checkResult: previous?.checkResult, comments: mergeComments(remote, previous), fixToken: previous?.fixToken,
     updated: remote.platform === 'local' && previous && !changed ? previous.updated : remote.updated,

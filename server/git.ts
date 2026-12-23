@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import type { Checkout, Project, Settings, WorkItem } from '../shared/model'
+import { commitUrl, type Checkout, type CommitEntry, type Project, type Settings, type WorkItem } from '../shared/model'
 import { gitAuth, remoteUrl } from './auth'
 import { Store } from './store'
 import { clean, contains, hash, InputError, localPath, messageOf, privateDirectory, run, within, type RunOptions } from './system'
@@ -87,6 +87,47 @@ export async function cachedCommitTime(home: string, item: WorkItem) {
   // Committer dates need not be monotonic; a backdated tip can have a newer parent.
   const log = await git(repo, [`--git-dir=${repo}`, 'log', '--format=%ct', `${base}..${head}`, '--'], { env })
   return log.trim().split(/\r?\n/).reduce((latest, seconds) => Math.max(latest, Number(seconds) * 1000), 0)
+}
+
+export async function listCommits(repo: string, base: string, head: string, item?: Pick<WorkItem, 'platform' | 'url'>, gitDir?: string): Promise<CommitEntry[]> {
+  const env = { GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' }
+  const prefix = gitDir ? [`--git-dir=${gitDir}`] : []
+  const range = base === head ? ['-n', '1', oid(head)] : ['--reverse', '-n', '250', `${oid(base)}..${oid(head)}`]
+  const raw = await git(repo, [...prefix, 'log', '--format=%H%x1f%an%x1f%ct%x1f%s%x1e', ...range, '--'], { env, limit: 2_000_000 })
+  const entries: CommitEntry[] = []
+  for (const record of raw.split('\x1e')) {
+    const trimmed = record.trim()
+    if (!trimmed) continue
+    const [sha, author, seconds, ...rest] = trimmed.split('\x1f')
+    if (!sha || !/^[0-9a-f]{40,64}$/i.test(sha)) continue
+    entries.push({
+      sha: sha.toLowerCase(),
+      author: clean(author || 'unknown').slice(0, 120),
+      date: (Number(seconds) || 0) * 1000,
+      title: clean(rest.join(' ').split(/\r?\n/)[0] || '(no message)').slice(0, 300),
+      url: item ? commitUrl(item, sha.toLowerCase()) : undefined,
+    })
+  }
+  return entries
+}
+
+export async function cachedCommits(home: string, project: Project, item: WorkItem): Promise<CommitEntry[] | undefined> {
+  if (!item.base || !item.head) return undefined
+  const candidates = [project.path, join(home, 'repositories', `${item.project}.git`)].filter(Boolean)
+  const base = oid(item.base)
+  const head = oid(item.head)
+  const env = { GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' }
+  for (const repo of candidates) {
+    if (!existsSync(repo) || existsSync(join(repo, 'shallow'))) continue
+    const bare = repo.endsWith('.git') && !existsSync(join(repo, '.git'))
+    const prefix = bare ? [`--git-dir=${repo}`] : []
+    try {
+      const objects = await git(repo, [...prefix, 'cat-file', '--batch-check=%(objecttype)'], { input: `${base}\n${head}\n`, env })
+      if (objects.trim().split(/\r?\n/).some(type => type !== 'commit')) continue
+      return await listCommits(repo, base, head, item, bare ? repo : undefined)
+    } catch { continue }
+  }
+  return undefined
 }
 
 export async function remoteHead(source: string, project: Project, settings: Settings, branch: string, signal?: AbortSignal) {

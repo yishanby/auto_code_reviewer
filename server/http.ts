@@ -71,6 +71,10 @@ async function api(req: IncomingMessage, url: URL, service: Service) {
     else if (path === '/api/review-models/test') return service.testModels(value)
     else if (path === '/api/review-once') service.reviewOnce(value)
     else if (path === '/api/review-details') await service.worker.loadReviewDetails(z.object({ item: z.string().min(1) }).parse(value).item)
+    else if (path === '/api/pr-commits') {
+      const parsed = z.object({ item: z.string().min(1), refresh: z.boolean().optional() }).strict().parse(value)
+      return service.worker.loadCommits(parsed.item, !!parsed.refresh)
+    }
     else if (path === '/api/review-batch') return service.reviewBatch(value)
     else if (path === '/api/conversations/link') await service.conversations.bind(value)
     else if (path === '/api/projects/enable') service.enable(value)
