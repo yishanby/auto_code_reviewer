@@ -67,7 +67,7 @@ function RuleDialog({ sources, rules, busy, change, connect, close, target, edit
     : options.every(option => option.disabled) ? '该仓库已为所有可选作者开启自动评审。'
       : !options.some(option => option.value === author && !option.disabled) ? '请选择尚未开启自动评审的作者。' : ''
   const invalidPlan = (editing || !saved) && passes ? planIssue(passes) : ''
-  return <Dialog title={<><CodeXml size={18} />{editing ? '评审模型与分工' : '添加自动评审'}</>} close={close} className="rule-dialog">
+  return <Dialog title={<><CodeXml size={18} />{editing ? '评审模型配置' : '添加自动评审'}</>} close={close} className="rule-dialog">
     <div className="form-body">
       {!available.length ? <p>请先连接并启用 GitHub 或 Azure DevOps 仓库。</p> : <>
         {(target || editing) && repo ? <div className="rule-target">
@@ -90,7 +90,7 @@ function RuleDialog({ sources, rules, busy, change, connect, close, target, edit
       {available.length ? <button className="btn primary" disabled={busy} onClick={async () => {
         if (issue || invalidPlan) { setAttempted(true); return }
         if (await change(project, author, editing ? 'configure' : 'enable', saved && !editing ? undefined : passes)) close()
-      }}>{editing ? '保存分工' : saved ? '重新开启' : '添加并开启'}</button>
+      }}>{editing ? '保存模型' : saved ? '重新开启' : '添加并开启'}</button>
         : <button className="btn primary" onClick={() => { close(); connect() }}>管理仓库</button>}
     </div>
   </Dialog>
@@ -100,7 +100,7 @@ function EditPlan({ rule, ...props }: AddProps & { rule: ReviewRule }) {
   const [open, setOpen] = useState(false)
   const models = rule.passes?.map(reviewerName).join('、') || '本机 Codex'
   return <>
-    <button className="link edit-plan" title={`${models} · 修改评审分工`} aria-label={`配置评审模型 · ${models}`} onClick={() => setOpen(true)}>
+    <button className="link edit-plan" title={`${models} · 修改评审模型`} aria-label={`配置评审模型 · ${models}`} onClick={() => setOpen(true)}>
       <Layers size={14} />{rule.passes ? `${rule.passes.length} 模型` : '本机 Codex'}
     </button>
     {open && createPortal(<RuleDialog {...props} editing={rule} close={() => setOpen(false)} />, document.body)}

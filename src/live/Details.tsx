@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, GitCommitHorizontal, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, RefreshCw, Search, Sparkles, UserRoundCheck } from 'lucide-react'
 import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, isWork, label, modeName, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
-import { reviewers, reviewerName, reviewFocus } from '../../shared/review'
+import { reviewers, reviewerName, reviewFocusLabel } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
 import { errorMessage, findProject, jobFor, linkedTree, request, sessionTarget, useLive, type ApprovalPreview, type Tab } from './client'
@@ -225,7 +225,7 @@ function ReviewBreakdown({ item }: { item: WorkItem }) {
       const state = report.state === 'running' && item.state !== 'running' ? 'stopped' : report.state
       return <details key={report.reviewer} className={`model-result ${state}`} open={state === 'failed'}>
         <summary><ChevronDown size={14} /><span title={`${reviewers[report.reviewer].engine} · ${report.model}`}>{reviewerName(report)}</span>
-          <span>{reviewFocus[report.focus]}</span><strong>{state === 'running' ? '评审中' : state === 'stopped' ? '已停止' : state === 'failed' ? '失败' : state === 'waiting' ? '待回答' : report.count ? `${report.count} 条建议` : '无发现'}</strong>
+          <span>{reviewFocusLabel(report.focus)}</span><strong>{state === 'running' ? '评审中' : state === 'stopped' ? '已停止' : state === 'failed' ? '失败' : state === 'waiting' ? '待回答' : report.count ? `${report.count} 条建议` : '无发现'}</strong>
         </summary>
         <small>{reviewers[report.reviewer].engine} · {report.model}</small>
         {report.summary && <p>{report.summary}</p>}

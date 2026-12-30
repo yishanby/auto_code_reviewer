@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { compareFindings, currentReview, needsApproval, noFindings, reviewRounds, reviewToken } from '../shared/model'
-import { defaultPasses, planIssue, reviewFocus, type ReviewReport } from '../shared/review'
+import { defaultPasses, planIssue, reviewFocus, reviewFocusLabel, type ReviewPass, type ReviewReport } from '../shared/review'
 import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/claude'
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
 import { ingestPr } from '../server/reconcile'
 import { reviewPanel } from '../server/review'
-import { completeReview } from '../server/reviewer'
+import { completeReview, isEnglishProse, stripCodeSpans } from '../server/reviewer'
+import { codeReviewSkillBody } from '../server/reviewSkill'
 import { hash } from '../server/system'
 import { answer, project, review, testStore } from './support'
 
@@ -17,30 +18,79 @@ function request(): AssistantRequest {
   }
 }
 
-test('review passes have distinct prompts and reject malformed or redundant assignments', () => {
+test('review passes run full-spectrum English prompts, inject code-review skill, and reject malformed plans', () => {
   assert.equal(planIssue(defaultPasses), '')
+  assert.ok(defaultPasses.every(pass => pass.focus === 'all'))
   assert.ok(planIssue([]))
   const [first, second] = defaultPasses
-  assert.ok(planIssue([first, { ...second, focus: first.focus }]))
-  assert.ok(planIssue([first, { ...first, focus: second.focus }]))
+  // Multiple distinct models share focus='all' for independent full review (no division of labor).
+  assert.equal(planIssue([first, second]), '')
+  assert.ok(planIssue([first, { ...first }]))
+  assert.ok(planIssue([{ ...first, focus: 'other' as ReviewPass['focus'] }]))
   for (const model of ['', 'model --shell', '--flags', 'https://example.invalid', '../file', 'bad\nvalue']) {
     assert.ok(planIssue([{ ...first, model }]))
   }
+  assert.equal(reviewFocusLabel('all'), reviewFocus.all)
+  assert.equal(reviewFocusLabel('correctness'), '功能与边界')
+  assert.equal(reviewFocusLabel('performance'), '性能与并发')
+  assert.equal(reviewFocusLabel('regression'), '回归与测试')
+
+  const skill = codeReviewSkillBody()
+  assert.match(skill, /Correctness & Edge Cases/)
+  assert.match(skill, /Security & Trust Boundaries/)
+  assert.match(skill, /False-Positive Gate/)
+  assert.match(skill, /Priority Rubric/)
+
   for (const pass of defaultPasses) {
     const text = promptFor({ ...request(), pass })
     assert.match(text, /English only/)
+    assert.match(text, /Independent full review/)
+    assert.match(text, /Do NOT divide work/)
+    assert.match(text, /False-Positive Gate/)
     assert.doesNotMatch(text, /用简体中文回答/)
-    assert.ok(text.includes(reviewFocus[pass.focus]))
-    assert.match(text, /只读任务/)
+    assert.doesNotMatch(text, /独立评审维度/)
+    assert.doesNotMatch(text, /\p{Script=Han}/u)
+    assert.match(text, /read-only task/i)
     assert.match(text, /changed lines/)
+    if (pass.reviewer === 'opus') assert.match(text, /only have the supplied diff/)
+    else assert.match(text, /read-only access to the repository worktree/)
   }
   assert.doesNotMatch(promptFor(request()), /独立评审维度/)
   assert.match(promptFor(request()), /English only/)
+  assert.match(promptFor(request()), /False-Positive Gate/)
+  assert.doesNotMatch(promptFor(request()), /\p{Script=Han}/u)
   assert.match(promptFor({ ...request(), kind: 'chat' }), /用简体中文回答/)
   assert.match(promptFor({ ...request(), item: review(project({ platform: 'local' })) }), /用简体中文回答/)
+  assert.match(promptFor({ ...request(), item: review(project({ platform: 'local' })) }), /False-Positive Gate/)
 })
 
-test('invalid review prose never starts publication and an English retry preserves the file location', async context => {
+test('store normalizes legacy per-dimension review rules to full review', context => {
+  const store = testStore(context)
+  store.put('config', {
+    ...store.settings,
+    reviewRules: [{
+      project: 'p1', author: 'azure:user', enabled: true,
+      passes: [
+        { reviewer: 'astra', model: 'gpt-6.3-astra', focus: 'correctness' as ReviewPass['focus'] },
+        { reviewer: 'neon', model: 'gemini-4-neon', focus: 'performance' as ReviewPass['focus'] },
+      ],
+    }],
+  })
+  assert.deepEqual(store.settings.reviewRules[0].passes, [
+    { reviewer: 'astra', model: 'gpt-6.3-astra', focus: 'all' },
+    { reviewer: 'neon', model: 'gemini-4-neon', focus: 'all' },
+  ])
+})
+
+test('invalid review prose never starts publication, while English prose with non-Latin code examples is allowed', async context => {
+  assert.equal(isEnglishProse('Repetitions of `दिन` and `दान` become identical tokens.'), true)
+  assert.equal(isEnglishProse('Halfwidth Katakana `ｱｲｳｴｵ` is treated as one token.'), true)
+  assert.equal(isEnglishProse('Missing check for:\n```ts\nconst msg = "用户不存在"\n```\nAdd a guard.'), true)
+  assert.equal(isEnglishProse('The input 会导致重复邀请。'), false)
+  assert.equal(isEnglishProse('`会导致重复邀请`'), false)
+  assert.equal(isEnglishProse('Check `foo 会导致问题'), false)
+  assert.equal(stripCodeSpans('Keep `दिन` and ``code ` ｱ`` prose').replace(/\s+/g, ' ').trim(), 'Keep and prose')
+
   const store = testStore(context)
   const item = review(project())
   const sent: string[] = []
@@ -50,11 +100,12 @@ test('invalid review prose never starts publication and an English retry preserv
   }, answer({ summary, findings: [{ file: 'src/邀请.ts', line: 7, priority: 'P2', text }] }))
   await assert.rejects(run('评审摘要', 'Check the address.'), /英文/)
   await assert.rejects(run('Duplicate invites', 'The input 会导致重复邀请。'), /英文/)
+  await assert.rejects(run('Duplicate invites', '`会导致重复邀请`'), /英文/)
   assert.equal(sent.length, 0)
   assert.equal(store.rows('publication').length, 0)
-  await run('Duplicate invites', 'Check the address.')
+  await run('Unicode tokenization issue', 'Repetitions of `दिन` and `ｱｲｳｴｵ` collapse into identical tokens.')
   assert.equal(sent.length, 1)
-  assert.match(sent[0], /^\[ReviewFlow\] Code Review\n\nDuplicate invites\n\n\*\*P2\*\* `src\/邀请.ts:7` Check the address\.\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
+  assert.match(sent[0], /^\[ReviewFlow\] Code Review\n\nUnicode tokenization issue\n\n\*\*P2\*\* `src\/邀请\.ts:7` Repetitions of `दिन` and `ｱｲｳｴｵ` collapse into identical tokens\.\n\n<!-- reviewflow:[a-f0-9]{24} -->$/)
 })
 
 test('seven findings produce seven threads, only on matching added lines, with no replay on retry', async context => {

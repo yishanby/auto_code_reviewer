@@ -41,16 +41,17 @@ npm run --silent cli -- recheck $mine.id $mine.version $commentId
 
 `server/reviewer.ts` 处理评审调度、远端版本复核与评审结果发布；`server/ownPr.ts` 处理自己 PR 的评论验证、修复决策和回复。两者共用 `Worker` 的串行队列、工作树与执行检查。CLI 通过 `POST /api/pr-command` 调用 `server/prCommands.ts`，复用工作台的 `Service`，不直接打开 SQLite 或启动第二个 Worker。
 
-### 两个独立的 Agent Skill
+### Agent Skills
 
 在 ReviewFlow 仓库中使用支持 `.agents/skills` 的客户端。原 `reviewflow-review` 已拆分；已有调用请按 PR 归属改用以下名称。
 
 | Skill | 使用场景 | 示例 |
 | --- | --- | --- |
 | [auto-review](.agents/skills/auto-review/SKILL.md) | 评审他人 PR、本地比较、查看发现和待签核状态、配置持续评审 | 用 auto-review 查看该 PR 的评审结果，不启动新评审 |
+| [code-review](.agents/skills/code-review/SKILL.md) | 全面代码评审方法论、全维度检查清单、误报拦截、优先级分级与英文评论规范（同时自动注入评审 Agent 运行时 Prompt） | 按 code-review 规范评审当前变更 |
 | [manage-my-pr](.agents/skills/manage-my-pr/SKILL.md) | 查看自己 PR 的来评、CI、冲突和批准状态，只读复核或经确认后在本地修复 | 用 manage-my-pr 复核这条评论，先不要改代码 |
 
-两个 Skill 都是按需加载的操作说明，不是后台进程。CLI 提交作业后即可退出。只需一个常驻的 ReviewFlow 服务负责同步、队列和执行；无需 MCP 或定时调用 Skill。若服务早于本次更新启动，先等作业结束再重启。需要登录后自动运行时，可让系统任务计划在用户登录时启动一次 `npm start`，工作目录为本仓库，使用有 Git 和模型访问权限的用户身份。不要重复启动多个服务。
+上述操作 Skill 是按需加载的说明，不是后台进程；`code-review` 同时作为评审 Agent 的统一方法论注入每次代码评审。CLI 提交作业后即可退出。只需一个常驻的 ReviewFlow 服务负责同步、队列和执行；无需 MCP 或定时调用 Skill。若服务早于本次更新启动，先等作业结束再重启。需要登录后自动运行时，可让系统任务计划在用户登录时启动一次 `npm start`，工作目录为本仓库，使用有 Git 和模型访问权限的用户身份。不要重复启动多个服务。
 
 ```powershell
 node --import tsx server/cli.ts dashboard --review
@@ -99,17 +100,17 @@ $rule
 
 | 子命令（接在 `node --import tsx server/cli.ts` 后） | 效果 |
 | --- | --- |
-| `rules enable <project> <author> <version> [passes-json] --confirm` | 新建或启用，省略分工保留原方案 |
-| `rules configure <project> <author> <version> <passes-json或default> --confirm` | 更改已有规则的分工，不改变开关；`default` 恢复默认 Codex |
-| `rules disable <project> <author> <version> --confirm` | 停用但保留分工 |
+| `rules enable <project> <author> <version> [passes-json] --confirm` | 新建或启用，省略模型方案保留原方案 |
+| `rules configure <project> <author> <version> <passes-json或default> --confirm` | 更改已有规则的模型方案，不改变开关；`default` 恢复默认 Codex |
+| `rules disable <project> <author> <version> --confirm` | 停用但保留模型方案 |
 | `rules delete <project> <author> <version> --confirm` | 移除规则，保留评审历史 |
 | `rules local on/off <local.version> --confirm` | 对所有本地 Git 项目开启或关闭自动评审，取 `rules list` 中 `local.version` |
 
-`passes-json` 是单个 JSON 数组参数，例如 `'[{"reviewer":"astra","model":"gpt-6.3-astra","focus":"correctness"}]'`。角色为 `astra`、`neon`、`opus`，维度为 `correctness`、`performance`、`regression`，角色和维度分别不得重复。
+`passes-json` 是单个 JSON 数组参数，例如 `'[{"reviewer":"astra","model":"gpt-6.3-astra","focus":"all"},{"reviewer":"neon","model":"gemini-4-neon","focus":"all"}]'`。角色为 `astra`、`neon`、`opus`，角色不得重复；每个所选模型均独立执行全面评审（`focus: "all"`，省略或传入旧维度值也会自动归一化为 `"all"`）。
 
 **与单次 `review` 不同，启用规则可能立即触发评审，并在 `canComment: true` 时向平台发评论。** 范围是指定作者在该仓库的当前及后续符合条件的 PR。规则变更会触发服务同步，其他已授权自动化仍会运行。确认范围后可执行 `node --import tsx server/cli.ts rules enable $rule.project $rule.author $rule.version --confirm`，随后用 `rules list` 核对。规则保存成功不代表评审已经完成。
 
-Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <passes-json> --confirm` 添加尚未创建 PR 的作者。传入已同步的项目 ID、完整仓库标识、当前权限模式、逗号分隔的邮箱（最多 50 个）和模型分工。只接受组织目录中唯一匹配的有效个人账号，按稳定 ID 保存。遇到自己、重复作者、已有规则或身份不明确时整批不保存。该命令仅新增，不会覆盖已有规则。
+Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <passes-json> --confirm` 添加尚未创建 PR 的作者。传入已同步的项目 ID、完整仓库标识、当前权限模式、逗号分隔的邮箱（最多 50 个）和模型方案。只接受组织目录中唯一匹配的有效个人账号，按稳定 ID 保存。遇到自己、重复作者、已有规则或身份不明确时整批不保存。该命令仅新增，不会覆盖已有规则。
 
 在「自动化规则」勾选「仅显示自动评审范围」并保存，默认打开「我的评审」。列表、计数、`list review` 与自动评审只包含已开启规则下的开放、已发布 PR，并要求**最近 14 × 24 小时内创建，或当前 PR 有任一提交的提交者时间在此范围内**（含起点）。评论、构建、审批和同步时间不算；待签核也不例外。Azure DevOps 要求 `status=active` 且 `isDraft=false`。重置筛选不会取消此范围。不影响本地 Git 比较、「我的 PR」或「我的任务」。`readyToSignOff` 表示当前版本评审完成、无发现且待人工批准，并非 ADO 投票或构建通过。
 
@@ -131,7 +132,7 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 在「仓库与凭据 → 添加仓库」输入仓库标识或 HTTPS 地址。**连接范围是整个仓库**，即使粘贴 PR 地址也是如此。GitHub 和 Azure DevOps 在同一连接和账号下可勾选一种或两种用途，在仓库行点铅笔可随时修改：
 
 - **评审他人的 PR**（新连接界面默认勾选）：只读或允许发布评审评论。自动评审还需要按作者开启规则。
-  GitHub 和 Azure DevOps 的 PR 评审统一要求模型用英文撰写摘要和建议。发布前检查整批评论的正文，若仍含中文等非拉丁文字，系统会停止发布并提示重新评审。文件路径保持原样。本地 Git 评审、工作台对话和自己的 PR 维护不受影响。
+  GitHub 和 Azure DevOps 的 PR 评审全程使用英文 Prompt（注入 `.agents/skills/code-review/SKILL.md` 方法论），统一要求模型用英文撰写摘要和建议。发布前检查整批评论的正文（自动跳过反引号或代码块中的代码示例与字面量），若正文仍含中文等非拉丁文字，系统会停止发布并提示重新评审。文件路径保持原样。本地 Git 评审、工作台对话和自己的 PR 维护不受影响。
 - **管理我的 PR**：同步自己的 PR，按自动化规则和「我的 PR 与任务权限」验证来评、回复和修复。只读仍可调用模型；只想浏览时先关闭相关自动化。
 
 旧连接默认保留两种用途和原有权限。关闭某项会隐藏对应 PR、停止该项排队和运行中的作业，保留历史及作者规则；重新开启后会按原有规则同步。两项都不需要时暂停仓库。用途不改变本地 Git、ADO Task 或 GitHub Issue 的独立设置。分机使用时可在评审机只勾评审，在开发机只勾管理。
@@ -157,19 +158,19 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 - **持续评审**：从 PR 行或详情点「添加自动评审」，核对仓库和作者后点「添加并开启」。也可在「自动化规则 → 我的评审」先选仓库，再从该仓库同步过的 PR 作者中选择。同步或 Webhook 发现匹配的新 PR、新提交、强推或更换目标分支时，立即撤下旧结论与待批准标识，停止旧版自动评审并把最新版本加入队列。评审结束还会核对远端版本；不一致时丢弃结果、唤醒同步。标题、描述、评论、构建、审批变化和重复事件不重跑。
 - **停用与删除**：关闭开关保留规则，删除移除规则。停止相应的排队及运行中的自动评审，不影响手动任务、已完成的评审、审批状态、已发布评论或会话。没有规则时不自动评审。旧版全局开关及未限定仓库的名单不会自动转换为授权。
 
-## 多模型分工
+## 多模型全面评审
 
-新规则和旧规则默认沿用本机 Codex，不会自行启用其他服务。添加规则时选「多模型分工」，或在 PR 详情、自动化规则中点击现有规则的模型按钮。可勾选 1–3 个模型并交换评审维度。
+新规则和旧规则默认沿用本机 Codex，不会自行启用其他服务。添加规则时选「多模型全面评审」，或在 PR 详情、自动化规则中点击现有规则的模型按钮，可勾选 1–3 个模型。每个所选模型均独立执行完整的全维度评审（功能与边界、安全与信任边界、并发与资源、性能、兼容性与回归、测试充分性），不再按维度分工；旧规则保存的历史维度配置也会自动升级为全面评审。
 
-| CLI | 预设模型 ID | 默认侧重 |
+| CLI | 预设模型 ID | 评审范围 |
 | --- | --- | --- |
-| Codex | `gpt-6.3-astra` | 功能与边界 |
-| Codex | `gemini-4-neon` | 性能与并发 |
-| Claude Code | `claude-opus-5-5` | 回归与测试 |
+| Codex | `gpt-6.3-astra` | 全面评审（全部维度） |
+| Codex | `gemini-4-neon` | 全面评审（全部维度） |
+| Claude Code | `claude-opus-5-5` | 全面评审（全部维度） |
 
 - 预设是传给本机 CLI 的 `--model` 参数，不保证账号或服务支持。Gemini 需要本机 Codex 所配置的服务能路由该模型；Opus 需要安装并登录 Claude Code。可在「配置模型 ID」填写实际别名，不填写命令、网址或密钥。点「测试模型」会在临时空目录中使用内置样例，消耗模型额度，但不发送仓库内容、不触发评审、不保存规则。
-- 启用规则后，匹配 PR 的自动评审、手动重评和补充评审使用同一方案。修改分工从下一轮生效，不自动重跑已完成的版本。关闭规则后，单次评审回到本机默认 Codex。我的 PR 验证、任务实现、普通对话和本地 Git 评审仍用 Codex。
-- 同一版本的各模型并行只读评审。向所选模型提供 PR 元数据、差异与本轮补充，不注入工作台的整段对话。Codex 分别按 PR、模型及维度复用独立线程。Claude Code 只评审传入的差异，不开放内置文件和执行工具，不保存 CLI 会话；差异超过 90,000 个字符时明确失败而非截断判定。
+- 启用规则后，匹配 PR 的自动评审、手动重评和补充评审使用同一方案。修改模型方案从下一轮生效，不自动重跑已完成的版本。关闭规则后，单次评审回到本机默认 Codex。我的 PR 验证、任务实现、普通对话和本地 Git 评审仍用 Codex。
+- 同一版本的各模型并行只读评审。向所选模型提供 PR 元数据、差异、本轮补充以及 `.agents/skills/code-review/SKILL.md` 的全维度评审方法论，不注入工作台的整段对话。Codex 分别按 PR 和模型复用独立线程，可在只读工作树内检查调用方与测试。Claude Code 只评审传入的差异，不开放内置文件和执行工具，不保存 CLI 会话；差异超过 90,000 个字符时明确失败而非截断判定。
 - 点 PR 查看每个模型的进度、结论和建议来源。有模型失败或等待回答时不发布、不显示待批准，已完成的分项仍可查看。失败后可更正模型 ID 或取消勾选不可用的模型，再点「重试」重新运行整轮；不会静默换模型。
 - 所有分项完成后按仓库权限逐条发布英文评论。每个 finding 独立成帖，不同模型即使提出相同问题也各自保留优先级和讨论串。能匹配到当前差异右侧新增行时发布行内评论，否则发布带文件和行号的独立 PR 评论。不另发汇总，也不拆分已发布的旧评论。中途停止后，仅在发布内容和顺序一致时跳过已确认的评论继续；写入结果不明时先核对平台，不自动重发。
 
@@ -212,7 +213,7 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 | `REVIEWFLOW_HOME` | 本地数据目录，默认 `~/.reviewflow`，重启后生效 |
 | `REVIEWFLOW_PORT` | 服务端口，默认 `5173` |
 | `REVIEWFLOW_CODEX_BIN` | `codex` 不在 PATH 时填可执行文件绝对路径 |
-| `REVIEWFLOW_MODEL` | 默认 Codex 模型；未设置时采用本机配置。分工评审优先使用每个角色指定的模型 ID |
+| `REVIEWFLOW_MODEL` | 默认 Codex 模型；未设置时采用本机配置。多模型评审优先使用每个角色指定的模型 ID |
 | `REVIEWFLOW_CLAUDE_BIN` | 需要 Claude Code 且 `claude` 不在 PATH 时，填可执行文件绝对路径 |
 | `REVIEWFLOW_GITHUB_WEBHOOK_SECRET` | 启用 `POST /hooks/github`，验证 GitHub HMAC-SHA256 |
 | `REVIEWFLOW_ADO_WEBHOOK_SECRET` | 启用 `POST /hooks/azure`，Basic 用户名 `reviewflow`，密码为该变量 |

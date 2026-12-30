@@ -92,8 +92,8 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
   const before = remoteRule(settings, repo, project, author)
   if (input.version !== before.version) throw new InputError('仓库、权限或评审规则已变化，请重新读取规则。', 409)
   if (!before.exists && operation !== 'enable') throw new InputError('该作者没有已保存的规则。', 404)
-  if (operation === 'configure' && plan === undefined) throw new InputError('请指定模型分工或 default。')
-  if (plan !== undefined && operation !== 'configure' && operation !== 'enable') throw new InputError('停用或删除时不能指定模型分工。')
+  if (operation === 'configure' && plan === undefined) throw new InputError('请指定模型方案或 default。')
+  if (plan !== undefined && operation !== 'configure' && operation !== 'enable') throw new InputError('停用或删除时不能指定模型方案。')
   if (plan === 'default' && operation !== 'configure') throw new InputError('请使用 configure 恢复默认模型。')
   const passes: unknown = plan && plan !== 'default' ? JSON.parse(plan) : undefined
   service.reviewRule({ project, author, action: operation, passes })

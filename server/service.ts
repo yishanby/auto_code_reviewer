@@ -1,7 +1,7 @@
 import { basename, relative } from 'node:path'
 import { z } from 'zod'
 import { repositorySlug } from '../shared/repository'
-import { planIssue, reviewers, reviewFocus } from '../shared/review'
+import { acceptedReviewFocuses, planIssue, reviewers } from '../shared/review'
 import { allowsWorkflow, autoReviews, canEdit, canReviewComment, isWork, manualReviewReason, recentReviewActivity, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type Settings, type WorkItem } from '../shared/model'
 import { codexProgram, type Assistant } from './codex'
 import { claudeProgram } from './claude'
@@ -28,7 +28,7 @@ const short = z.string().trim().max(240)
 const ruleTarget = z.object({ project: short.min(1), author: short.min(1) }).strict()
 const reviewPasses = z.array(z.object({
   reviewer: z.enum(Object.keys(reviewers) as (keyof typeof reviewers)[]), model: z.string().trim().max(120),
-  focus: z.enum(Object.keys(reviewFocus) as (keyof typeof reviewFocus)[]),
+  focus: z.enum(acceptedReviewFocuses).optional().transform(() => 'all' as const),
 }).strict()).max(3).superRefine((passes, ctx) => {
   const message = planIssue(passes)
   if (message) ctx.addIssue({ code: 'custom', message })
