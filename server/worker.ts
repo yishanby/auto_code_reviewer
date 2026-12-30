@@ -8,7 +8,7 @@ import { azureCooldown, initialize, prId } from './providers/api'
 import { assertHead, publishTree } from './publish'
 import { applyDecisions, discussionToken, mergeDecisions, planResponse, queueValidation, validationBatch } from './ownPr'
 import type { Ownership } from './ownership'
-import { completeReview, reviewSkipReason } from './reviewer'
+import { completeReview, reviewSkipReason, syncFindingResolutions } from './reviewer'
 import { reviewPanel } from './review'
 import { identity } from './auth'
 import { Store } from './store'
@@ -73,7 +73,11 @@ export class Worker {
       latest.head !== item.head || latest.base !== item.base || latest.source !== item.source || latest.target !== item.target ||
       latest.draft !== item.draft || latest.authorId !== item.authorId || repo.viewer !== project.viewer ||
       identity(repo, this.store.settings) !== identity(project, settings)) throw new InputError('PR 或账号已变化，请刷新后重试。', 409)
-    if (latest.detailsDeferred) this.store.put('item', { ...latest, ...details, detailsDeferred: false })
+    if (latest.detailsDeferred) {
+      const updated = { ...latest, ...details, detailsDeferred: false }
+      const synced = syncFindingResolutions(updated, details.comments)
+      this.store.put('item', { ...updated, ...synced })
+    }
   }
 
   async loadCommits(id: string, refresh = false) {

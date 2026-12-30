@@ -83,6 +83,8 @@ export interface Project extends ProjectInput {
 
 export interface Check { name: string; status: Build; url?: string; detail?: string }
 export interface DiffPreview { kind: 'review' | 'changes'; files: string[]; patch: string; truncated: boolean }
+export type FindingResolution = 'fixed' | 'closed' | 'wontFix' | 'byDesign' | 'resolved' | 'outdated'
+
 export interface Comment {
   id: string
   thread: string
@@ -92,6 +94,7 @@ export interface Comment {
   updated: number
   incoming: boolean
   resolved: boolean
+  threadStatus?: FindingResolution | 'active' | 'pending'
   link?: string
   decision?: 'fix' | 'reply' | 'ask' | 'ignore'
   reason?: string
@@ -107,6 +110,11 @@ export interface Finding {
   priority: 'P1' | 'P2' | 'P3'
   text: string
   reviewers?: Reviewer[]
+  marker?: string
+  thread?: string
+  link?: string
+  resolved?: boolean
+  resolution?: FindingResolution
 }
 
 export interface CommitEntry {
@@ -393,6 +401,29 @@ export function currentReview(item: WorkItem) {
   return item.kind === 'review' && !item.draft && !item.closed && !item.question && item.state === 'done' &&
     item.reviewed === reviewToken(item) && Array.isArray(item.findings) &&
     (!item.reviewReports || item.reviewReports.length > 0 && item.reviewReports.every(report => report.state === 'done'))
+}
+
+export function openFindings(item: Pick<WorkItem, 'findings'>) {
+  return (item.findings ?? []).filter(finding => !finding.resolved)
+}
+
+export function resolvedFindings(item: Pick<WorkItem, 'findings'>) {
+  return (item.findings ?? []).filter(finding => !!finding.resolved)
+}
+
+export function allFindingsResolved(item: WorkItem) {
+  return currentReview(item) && (item.findings?.length ?? 0) > 0 && openFindings(item).length === 0
+}
+
+export function findingResolutionLabel(resolution?: FindingResolution) {
+  switch (resolution) {
+    case 'fixed': return 'Fixed'
+    case 'closed': return 'Closed'
+    case 'wontFix': return "Won't Fix"
+    case 'byDesign': return 'By Design'
+    case 'outdated': return 'Outdated'
+    default: return 'Resolved'
+  }
 }
 
 export function noFindings(item: WorkItem) {

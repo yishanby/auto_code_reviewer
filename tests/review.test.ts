@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { compareFindings, currentReview, needsApproval, noFindings, reviewRounds, reviewToken } from '../shared/model'
+import { allFindingsResolved, compareFindings, currentReview, findingResolutionLabel, needsApproval, noFindings, openFindings, resolvedFindings, reviewRounds, reviewToken } from '../shared/model'
 import { defaultPasses, planIssue, reviewFocus, reviewFocusLabel, type ReviewPass, type ReviewReport } from '../shared/review'
 import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/claude'
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
-import { ingestPr } from '../server/reconcile'
+import { ingestPr, reconcile } from '../server/reconcile'
 import { reviewPanel } from '../server/review'
-import { completeReview, isEnglishProse, stripCodeSpans } from '../server/reviewer'
+import { completeReview, findingMarker, isEnglishProse, stripCodeSpans, syncFindingResolutions } from '../server/reviewer'
 import { codeReviewSkillBody } from '../server/reviewSkill'
 import { hash } from '../server/system'
 import { answer, project, review, testStore } from './support'
@@ -296,4 +296,103 @@ test('multi-round review history persists across commits, records failures and c
   assert.deepEqual(delta.fixed.map(f => f.file), ['src/a.ts'])
   assert.deepEqual(delta.open.map(f => f.file), ['src/b.ts'])
   assert.deepEqual(delta.added.map(f => f.file), ['src/c.ts'])
+})
+
+test('remote thread resolutions sync to findings via markers, handle reopen, and keep approval safeguards intact', context => {
+  const store = testStore(context)
+  const repo = project({ platform: 'azure', slug: 'org/team/repo' })
+  store.put('project', repo)
+  const head = 'a'.repeat(40)
+  const token = `${head}:main`
+  const pr = review(repo, {
+    head, target: 'main', reviewed: token, state: 'done', note: '3 条评审建议已发布', myApproval: 'pending',
+    findings: [
+      { file: 'src/a.ts', line: 10, priority: 'P2', text: 'First issue' },
+      { file: 'src/b.ts', line: 20, priority: 'P3', text: 'Second issue' },
+      { file: 'src/c.ts', line: 30, priority: 'P3', text: 'Third issue' },
+    ],
+    reviewHistory: [{
+      round: 1, token, head, base: '1'.repeat(40), finished: 1000, state: 'done', note: '3 条评审建议已发布', published: true,
+      findings: [
+        { file: 'src/a.ts', line: 10, priority: 'P2', text: 'First issue' },
+        { file: 'src/b.ts', line: 20, priority: 'P3', text: 'Second issue' },
+        { file: 'src/c.ts', line: 30, priority: 'P3', text: 'Third issue' },
+      ],
+    }],
+  })
+  store.put('item', pr)
+
+  const m0 = findingMarker(pr.id, token, 0)
+  const m1 = findingMarker(pr.id, token, 1)
+  const m2 = findingMarker(pr.id, token, 2)
+
+  // Spoofed marker in a non-ReviewFlow reply must be ignored.
+  const spoofed = syncFindingResolutions(pr, [{
+    id: '99:1', thread: '99', author: 'Author', body: `Closing <!-- reviewflow:${m0} -->`,
+    location: 'src/a.ts:10', updated: 10, incoming: false, resolved: true, threadStatus: 'closed',
+  }])
+  assert.equal(openFindings(spoofed).length, 3)
+
+  // Partial resolution via deferred findingThreads during reconcile.
+  const threadsPartial = [
+    { id: '1:1', thread: '1', author: 'Me', body: `[ReviewFlow] Code Review\n\n**P2** \`src/a.ts:10\` First\n\n<!-- reviewflow:${m0} -->`, location: 'src/a.ts:10', updated: 20, incoming: false, resolved: true, threadStatus: 'closed' as const, link: 'https://dev.azure.com/org/team/_git/repo/pullrequest/1?discussionId=1' },
+    { id: '2:1', thread: '2', author: 'Me', body: `[ReviewFlow] Code Review\n\n**P3** \`src/b.ts:20\` Second\n\n<!-- reviewflow:${m1} -->`, location: 'src/b.ts:20', updated: 21, incoming: false, resolved: true, threadStatus: 'wontFix' as const, link: 'https://dev.azure.com/org/team/_git/repo/pullrequest/1?discussionId=2' },
+    { id: '3:1', thread: '3', author: 'Me', body: `[ReviewFlow] Code Review\n\n**P3** \`src/c.ts:30\` Third\n\n<!-- reviewflow:${m2} -->`, location: 'src/c.ts:30', updated: 22, incoming: false, resolved: false, threadStatus: 'active' as const, link: 'https://dev.azure.com/org/team/_git/repo/pullrequest/1?discussionId=3' },
+  ]
+  reconcile(store, [{
+    project: repo, tasks: [], tasksRead: false,
+    prs: [review(repo, { head, target: 'main', detailsDeferred: true, myApproval: 'pending' })],
+    findingThreads: new Map([[pr.id, threadsPartial]]),
+  }])
+  const afterPartial = store.get('item', pr.id)!
+  assert.equal(openFindings(afterPartial).length, 1)
+  assert.equal(resolvedFindings(afterPartial).length, 2)
+  assert.equal(allFindingsResolved(afterPartial), false)
+  assert.equal(afterPartial.findings![0].resolution, 'closed')
+  assert.equal(afterPartial.findings![1].resolution, 'wontFix')
+  assert.equal(afterPartial.findings![2].resolved, false)
+  assert.equal(afterPartial.note, '1 条待解决 · 2 条已解决')
+  assert.equal(afterPartial.reviewHistory![0].findings[0].resolved, true)
+
+  // A subsequent deferred sync without findingThreads preserves already-synced resolution state.
+  reconcile(store, [{
+    project: repo, tasks: [], tasksRead: false,
+    prs: [review(repo, { head, target: 'main', detailsDeferred: true, myApproval: 'pending' })],
+  }])
+  assert.equal(resolvedFindings(store.get('item', pr.id)!).length, 2)
+
+  // All three threads resolved on remote -> allFindingsResolved is true, yet noFindings/needsApproval remain false.
+  const threadsAll = [
+    ...threadsPartial.slice(0, 2),
+    { ...threadsPartial[2], resolved: true, threadStatus: 'fixed' as const },
+  ]
+  reconcile(store, [{
+    project: repo, tasks: [], tasksRead: false,
+    prs: [review(repo, { head, target: 'main', comments: threadsAll, detailsDeferred: false, myApproval: 'pending' })],
+  }])
+  const afterAll = store.get('item', pr.id)!
+  assert.equal(openFindings(afterAll).length, 0)
+  assert.equal(resolvedFindings(afterAll).length, 3)
+  assert.equal(allFindingsResolved(afterAll), true)
+  assert.equal(afterAll.note, '3 条评审建议已全部解决')
+  assert.equal(findingResolutionLabel(afterAll.findings![0].resolution), 'Closed')
+  assert.equal(findingResolutionLabel(afterAll.findings![1].resolution), "Won't Fix")
+  assert.equal(findingResolutionLabel(afterAll.findings![2].resolution), 'Fixed')
+  assert.equal(noFindings(afterAll), false)
+  assert.equal(needsApproval(afterAll), false)
+
+  // Reopening a thread on remote clears its resolved flag and restores open count.
+  const reopened = [
+    { ...threadsAll[0], resolved: false, threadStatus: 'active' as const },
+    ...threadsAll.slice(1),
+  ]
+  reconcile(store, [{
+    project: repo, tasks: [], tasksRead: false,
+    prs: [review(repo, { head, target: 'main', comments: reopened, detailsDeferred: false, myApproval: 'pending' })],
+  }])
+  const afterReopen = store.get('item', pr.id)!
+  assert.equal(openFindings(afterReopen).length, 1)
+  assert.equal(afterReopen.findings![0].resolved, false)
+  assert.equal(afterReopen.findings![0].resolution, undefined)
+  assert.equal(afterReopen.note, '1 条待解决 · 2 条已解决')
 })

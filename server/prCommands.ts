@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { allowsWorkflow, canReviewComment, currentReview, needsApproval, reviewAuthorKey, reviewAuthors, reviewRequest, reviewRounds, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canReviewComment, currentReview, needsApproval, openFindings, resolvedFindings, reviewAuthorKey, reviewAuthors, reviewRequest, reviewRounds, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
 import { localEditBlocker } from './ownPr'
 import { ownershipCommand } from './ownership'
@@ -34,7 +34,12 @@ export type PrCommand = z.input<typeof command>
 
 function overview(item: WorkItem, repository: string) {
   const { id, kind, platform, project, number, title, author, url, head, target, draft, state, lastJob, createdAt, lastCommitAt } = item
-  return { id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, createdAt, lastCommitAt, reviewRounds: reviewRounds(item).length, readyToSignOff: needsApproval(item) }
+  return {
+    id, kind, platform, project, repository, number, title, author, url, head, target, draft, state, lastJob, createdAt, lastCommitAt,
+    reviewRounds: reviewRounds(item).length,
+    ...(item.findings ? { openFindings: openFindings(item).length, resolvedFindings: resolvedFindings(item).length } : {}),
+    readyToSignOff: needsApproval(item),
+  }
 }
 
 function versionOf(item: WorkItem, project: Project, ownershipRevision?: string) {
@@ -153,7 +158,7 @@ export function prCommand(service: Service, value: unknown) {
       checks: item.detailsDeferred ? undefined : item.checks, conflict: item.conflict,
       comments: item.kind === 'mine' ? item.comments.filter(c => c.incoming && !c.resolved)
         .map(({ id, author, body, location, decision, applied, published }) => ({ id, author, body, location, decision, applied, published })) : undefined,
-      review: currentReview(item) ? { summary: item.summary, findings: item.findings } : undefined,
+      review: currentReview(item) ? { summary: item.summary, findings: item.findings, openFindings: openFindings(item).length, resolvedFindings: resolvedFindings(item).length } : undefined,
       reviewHistory: reviewRounds(item),
       commits: item.commits,
     }

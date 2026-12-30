@@ -147,6 +147,26 @@ export class Service {
     if (missing) feed.warning = [feed.warning, `${missing} 个 PR 待核对提交日期，暂不显示或自动评审。`, error].filter(Boolean).join(' ')
   }
 
+  private async loadFindingResolutions(feed: Feed, client: PlatformClient, settings: Settings) {
+    if (!client.reviewThreads) return
+    let budget = 10
+    const threads = new Map<string, WorkItem['comments']>()
+    for (const item of feed.prs) {
+      if (this.stopped || budget <= 0 || azureCooldown(feed.project)) break
+      if (!item.detailsDeferred || item.kind !== 'review' || item.draft || item.closed) continue
+      if (settings.onlyAutoReviews && (!autoReviews(item, settings) || !recentReviewActivity(item))) continue
+      const previous = this.store.get('item', item.id)
+      if (!previous || previous.reviewed !== reviewToken(item) || !previous.findings?.length) continue
+      budget--
+      try {
+        threads.set(item.id, await client.reviewThreads(item))
+      } catch {
+        // Non-fatal: thread resolution status will be refreshed on the next sync or when details open.
+      }
+    }
+    if (threads.size) feed.findingThreads = threads
+  }
+
   private async pull() {
     const projects = this.store.rows('project').filter(project => project.enabled)
     const settings = this.store.settings
@@ -163,6 +183,7 @@ export class Service {
           const client = this.factory(project, settings)
           const feed = await client.sync(project, settings, tracked, this.shutdown.signal)
           if (settings.onlyAutoReviews && allowsWorkflow(project, 'review')) await this.loadReviewActivity(feed, client, settings)
+          if (allowsWorkflow(project, 'review')) await this.loadFindingResolutions(feed, client, settings)
           feeds.push(feed)
         }
       } catch (error) {

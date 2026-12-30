@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, FolderGit2, GitBranch, LoaderCircle, MessageSquarePlus, Sparkles } from 'lucide-react'
-import { canEdit, isWork, label, noFindings, reviewBlocker, type Platform, type WorkItem } from '../../shared/model'
+import { canEdit, isWork, label, noFindings, openFindings, resolvedFindings, reviewBlocker, type Platform, type WorkItem } from '../../shared/model'
 import { ProviderIcon, Select } from '../ui'
 import { findProject, jobFor, linkedTree, useLive } from './client'
 
@@ -34,7 +34,13 @@ export function itemStatus(item: WorkItem) {
   if (item.state === 'local') return ['purple', '本地改动']
   if (noFindings(item)) return ['green', 'No findings']
   if (item.kind === 'mine') return item.approvals.length ? ['green', '已批准'] : ['blue', '待评审']
-  if (item.state === 'done') return item.findings?.length ? ['orange', `${item.findings.length} 条建议`] : ['green', '已完成']
+  if (item.state === 'done') {
+    if (!item.findings?.length) return ['green', '已完成']
+    const open = openFindings(item).length
+    const resolved = resolvedFindings(item).length
+    if (!open && resolved) return ['green', `已解决 ${resolved} 条`]
+    return ['orange', resolved ? `${open} 条待解决` : `${open} 条建议`]
+  }
   return ['gray', '待处理']
 }
 

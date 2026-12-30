@@ -1,6 +1,6 @@
-import { allowsWorkflow, canEdit, isWork, label, legacyReviewEntry, reviewBlocker, reviewToken, type Project, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canEdit, isWork, label, legacyReviewEntry, reviewBlocker, reviewToken, type Comment, type Project, type WorkItem } from '../shared/model'
 import { queueMaintenance } from './ownPr'
-import { queueReview, reviewSkipReason } from './reviewer'
+import { queueReview, reviewSkipReason, syncFindingResolutions } from './reviewer'
 import type { Feed } from './providers/api'
 import { InputError } from './system'
 import { Store } from './store'
@@ -24,7 +24,7 @@ function cancelPending(store: Store, id: string, reason: string) {
   }
 }
 
-export function ingestPr(store: Store, remote: WorkItem, project: Project) {
+export function ingestPr(store: Store, remote: WorkItem, project: Project, findingThreads?: Comment[]) {
   if (!allowsWorkflow(project, remote.kind)) return
   const previous = store.get('item', remote.id)
   const changed = !previous || reviewToken(previous) !== reviewToken(remote) || previous.kind !== remote.kind
@@ -45,6 +45,10 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project) {
     updated: remote.platform === 'local' && previous && !changed ? previous.updated : remote.updated,
     added: remote.added ?? (changed ? undefined : previous?.added), removed: remote.removed ?? (changed ? undefined : previous?.removed),
     files: remote.files ?? (changed ? undefined : previous?.files), closed: false,
+  }
+  if (!changed && item.kind === 'review' && item.findings?.length) {
+    const sourceComments = item.detailsDeferred ? findingThreads : item.comments
+    if (sourceComments?.length) Object.assign(item, syncFindingResolutions(item, sourceComments))
   }
   if (changed || previous?.closed || previous?.draft !== item.draft) {
     cancelPending(store, item.id, '代码版本已更新')
@@ -164,7 +168,7 @@ export function reconcile(store: Store, feeds: Feed[]) {
   store.transaction(() => {
     for (const feed of feeds) {
       store.put('project', { ...feed.project, lastSync: Date.now(), syncError: feed.warning || undefined })
-      for (const pr of feed.prs) ingestPr(store, pr, feed.project)
+      for (const pr of feed.prs) ingestPr(store, pr, feed.project, feed.findingThreads?.get(pr.id))
     }
     const seen = new Set(feeds.flatMap(feed => [...feed.prs, ...feed.tasks].map(item => item.id)))
     for (const feed of feeds) {

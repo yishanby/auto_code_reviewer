@@ -259,6 +259,10 @@ a.commit-sha:hover code { text-decoration: underline; }
 .round-finding-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; line-height: 1.55; color: var(--secondary); }
 .round-finding-row code { font-family: Consolas, monospace; font-size: 11.5px; color: var(--ink); }
 .fixed-findings .round-finding-row { opacity: .82; }
+.round-finding-row.resolved { opacity: .72; }
+.finding.resolved { opacity: .76; background: #fafbfd; border-color: #dde3ee; }
+.finding-resolution { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-weight: 560; padding: 1px 7px; border-radius: 999px; background: #e9faf2; color: #126f4e; margin-left: 4px; white-space: nowrap; }
+.finding-link { margin-left: auto; font-size: 11.5px; white-space: nowrap; }
 .commit-row { border: 1px solid var(--line); border-radius: 9px; padding: 10px 13px; background: #fff; }
 .commit-main { display: flex; flex-direction: column; gap: 4px; }
 .commit-top { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12px; }
