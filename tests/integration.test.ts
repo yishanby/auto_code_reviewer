@@ -406,6 +406,11 @@ test('HTTP integration: local-only API, signed webhook wakeups, validation, snap
       [{ ...defaultPasses[0], reviewer: 'shell' }], [{ ...defaultPasses[0], focus: 'other' }], [{ ...defaultPasses[0], command: 'exec' }]]) {
       assert.equal((await post('review-rules', { ...target, passes })).status, 400)
     }
+    assert.equal((await post('review-rules', { ...target, passes: [
+      { reviewer: 'astra', model: 'gpt-6.3-astra', focus: 'correctness' },
+      { reviewer: 'neon', model: 'gemini-4-neon', focus: 'performance' },
+    ] })).status, 200)
+    assert.deepEqual(store.settings.reviewRules[0].passes, defaultPasses.slice(0, 2))
     assert.equal((await post('review-rules', { ...target, passes: defaultPasses })).status, 200)
     assert.equal((await rule('github:taylor', 'disable')).status, 200)
     assert.deepEqual(store.settings.reviewRules[0], { ...ruleFor(first), enabled: false, passes: defaultPasses })

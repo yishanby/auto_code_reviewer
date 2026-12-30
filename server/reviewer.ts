@@ -39,11 +39,47 @@ function addedLines(diff: string, targets: Set<string>) {
   return added
 }
 
+export function stripCodeSpans(text: string) {
+  const withoutFences = text.replace(/(^|\r?\n)[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?\r?\n[ \t]*\2[ \t]*(?=\r?\n|$)/g, '$1 ')
+  let out = ''
+  let i = 0
+  while (i < withoutFences.length) {
+    if (withoutFences[i] !== '`') {
+      out += withoutFences[i++]
+      continue
+    }
+    let ticks = 0
+    while (i + ticks < withoutFences.length && withoutFences[i + ticks] === '`') ticks++
+    let cursor = i + ticks
+    let closed = -1
+    while (cursor < withoutFences.length) {
+      if (withoutFences[cursor] !== '`') { cursor++; continue }
+      let run = 0
+      while (cursor + run < withoutFences.length && withoutFences[cursor + run] === '`') run++
+      if (run === ticks) { closed = cursor + run; break }
+      cursor += run
+    }
+    if (closed > 0) {
+      out += ' '
+      i = closed
+    } else {
+      out += withoutFences.slice(i, i + ticks)
+      i += ticks
+    }
+  }
+  return out
+}
+
+export function isEnglishProse(text: string) {
+  const prose = stripCodeSpans(text)
+  return /[A-Za-z]/.test(prose) && !/(?!\p{Script=Latin})\p{Letter}/u.test(prose)
+}
+
 function reviewComments(output: AssistantOutput, diff: string) {
   const summary = output.findings.length === 1 && !output.findings[0].reviewers ? output.summary : ''
   const prose = output.findings.map(finding => finding.text)
   if (summary) prose.push(summary)
-  if (prose.some(text => !/[A-Za-z]/.test(text) || /(?!\p{Script=Latin})\p{Letter}/u.test(text))) {
+  if (prose.some(text => !isEnglishProse(text))) {
     throw new Error('评审内容不符合英文发布要求，未发送评论。请重新评审。')
   }
   const targets = output.findings.map(({ file, line }) => ({ file: file.replaceAll('\\', '/').replace(/^\.\//, ''), line }))

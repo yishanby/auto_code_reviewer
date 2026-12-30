@@ -1,9 +1,6 @@
 import { useState } from 'react'
 import { ChevronDown, Layers, LoaderCircle, Monitor } from 'lucide-react'
 import { defaultPasses, modelId, planIssue, reviewers, reviewerName, reviewFocus, type ModelCheck, type ReviewPass } from '../shared/review'
-import { Select } from './ui'
-
-const dimensions = Object.entries(reviewFocus).map(([value, label]) => ({ value, label }))
 
 export type TestModels = (passes: ReviewPass[]) => Promise<ModelCheck[] | null>
 
@@ -22,17 +19,12 @@ export function ReviewPlan({ passes, change, claude, testModels }: {
   function toggle(preset: ReviewPass, checked: boolean) {
     if (!passes) return
     if (!checked) return change(passes.filter(pass => pass.reviewer !== preset.reviewer))
-    const free = defaultPasses.filter(option => !passes.some(pass => pass.focus === option.focus))
-    const focus = free.find(option => option.focus === preset.focus)?.focus ?? free[0].focus
-    change([...passes, { ...preset, focus }])
-  }
-  function assign(selected: ReviewPass, focus: ReviewPass['focus']) {
-    change(passes?.map(pass => pass === selected ? { ...pass, focus } : pass.focus === focus ? { ...pass, focus: selected.focus } : pass))
+    change([...passes, { ...preset, focus: 'all' }])
   }
   return <fieldset disabled={testing} className="review-plan">
     <div className="platform-select" role="group" aria-label="评审模式">
       <button type="button" aria-pressed={!passes} onClick={() => change()}><Monitor size={16} />本机 Codex</button>
-      <button type="button" aria-pressed={!!passes} onClick={() => change(passes ?? defaultPasses)}><Layers size={16} />多模型分工</button>
+      <button type="button" aria-pressed={!!passes} onClick={() => change(passes ?? defaultPasses)}><Layers size={16} />多模型全面评审</button>
     </div>
     {passes && <>
       <div className="review-dimensions">{defaultPasses.map(preset => {
@@ -43,8 +35,7 @@ export function ReviewPlan({ passes, change, claude, testModels }: {
           <label><input type="checkbox" checked={!!pass} onChange={event => toggle(preset, event.target.checked)} />
             <span>{name}<small>{engine}{result && <span className={result.error ? 'check-failed' : 'ok'}> · {result.error ? '失败' : '可用'}</span>}</small></span>
           </label>
-          <Select label={`${name} 的评审维度`} value={pass?.focus ?? preset.focus} disabled={!pass} options={dimensions}
-            onChange={focus => pass && assign(pass, focus as ReviewPass['focus'])} />
+          <span className={`dimension-scope ${pass ? 'active' : ''}`}>{reviewFocus.all}</span>
         </div>
       })}</div>
       {!!passes.length && <details className="model-ids"><summary><ChevronDown size={14} />配置模型 ID</summary>
@@ -63,7 +54,7 @@ export function ReviewPlan({ passes, change, claude, testModels }: {
         <p>可修改模型 ID 后重试，或取消勾选不可用的模型。</p>
       </div>}
       {claude === '不可用' && passes.some(pass => pass.reviewer === 'opus') && <p className="error" role="alert">本机未检测到 Claude Code，请先安装或取消勾选 Opus。</p>}
-      <p>每轮向所选的 {passes.length} 个模型发送 PR 信息与代码差异。请确认仓库允许使用这些服务。任一失败都不会标记为无发现。</p>
+      <p>每轮由所选的 {passes.length} 个模型各自独立执行全面评审（功能与边界、安全、并发与资源、性能、兼容性与回归），不做分工。请确认仓库允许使用这些服务。任一失败都不会标记为无发现。</p>
     </>}
   </fieldset>
 }

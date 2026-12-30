@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { allowsWorkflow, type Checkout, type ConversationLink, type Diagnostics, type JobKind, type Message, type Project, type Settings, type Snapshot, type TaskRun, type WorkItem } from '../shared/model'
+import { normalizeReviewPasses } from '../shared/review'
 import { clean, defaultRoot, hash, privateDirectory, randomId } from './system'
 
 interface Tables {
@@ -65,7 +66,11 @@ export class Store {
       delete saved.autoReview
       delete saved.authors
     }
-    return { ...defaults(), ...saved }
+    const merged = { ...defaults(), ...saved }
+    return {
+      ...merged,
+      reviewRules: merged.reviewRules.map(rule => rule.passes ? { ...rule, passes: normalizeReviewPasses(rule.passes) } : rule),
+    }
   }
 
   transaction<Result>(operation: () => Result): Result {

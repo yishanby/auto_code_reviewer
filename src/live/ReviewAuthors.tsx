@@ -13,7 +13,7 @@ export function authorLabel(item: WorkItem) {
 function useRuleActions() {
   const { post } = useLive()
   const change = async (project: string, author: string, action: ReviewRuleAction, passes?: ReviewPass[]) => !!await post('review-rules', { project, author, action, passes },
-    action === 'configure' ? '已保存分工，下次评审生效' : action === 'enable' ? '已开启自动评审，正在同步该仓库的开放 PR' : action === 'disable' ? '已关闭这条自动评审规则' : '已删除规则，评审历史已保留')
+    action === 'configure' ? '已保存模型方案，下次评审生效' : action === 'enable' ? '已开启自动评审，正在同步该仓库的开放 PR' : action === 'disable' ? '已关闭这条自动评审规则' : '已删除规则，评审历史已保留')
   return { change, testModels: (passes: ReviewPass[]) => post<ModelCheck[]>('review-models/test', passes) }
 }
 

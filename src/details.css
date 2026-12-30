@@ -152,12 +152,14 @@ details[open] summary > svg { transform: rotate(90deg); }
 .review-plan { display: grid; gap: 11px; min-width: 0; padding: 0; margin: 0; border: 0; flex: none; }
 .review-plan .platform-select button { height: 36px; font-size: 13px; }
 .review-dimensions { padding: 0 13px; border: 1px solid var(--line); border-radius: 10px; }
-.dimension-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(118px, 42%); gap: 8px; align-items: center; padding: 9px 0; }
+.dimension-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 9px 0; }
 .dimension-row + .dimension-row { border-top: 1px solid var(--line); }
 .dimension-row label { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; }
 .dimension-row small { display: block; font-size: 11px; font-weight: 400; color: var(--muted); margin-top: 2px; }
 .dimension-row input { flex: none; }
-.dimension-row select, .model-ids input { font-size: 12.5px; height: 34px; min-width: 0; }
+.dimension-scope { font-size: 12px; color: var(--muted); padding: 4px 10px; border-radius: 999px; background: #f4f5f9; white-space: nowrap; }
+.dimension-scope.active { color: var(--brand-ink); background: #efeaff; font-weight: 530; }
+.model-ids input { font-size: 12.5px; height: 34px; min-width: 0; }
 .model-ids summary { display: flex; gap: 5px; align-items: center; cursor: pointer; font-size: 12.5px; color: var(--brand-ink); }
 .model-ids[open] summary svg { transform: rotate(180deg); }
 .model-ids label { margin-top: 8px; display: grid; grid-template-columns: 108px minmax(0, 1fr); align-items: center; font-size: 12.5px; }
