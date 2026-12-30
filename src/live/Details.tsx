@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, GitCommitHorizontal, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, RefreshCw, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, isWork, label, modeName, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
+import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, findingResolutionLabel, isWork, label, modeName, openFindings, resolvedFindings, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
 import { reviewers, reviewerName, reviewFocusLabel } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
@@ -305,11 +305,13 @@ function PrHistory({ item }: { item: WorkItem }) {
           const index = rounds.length - 1 - reversedIndex
           const previous = entry.state === 'done' ? doneBefore(index) : undefined
           const delta = previous ? compareFindings(previous.findings, entry.findings) : undefined
+          const roundOpen = openFindings(entry).length
+          const roundResolved = resolvedFindings(entry).length
           return <article key={`${entry.round}-${entry.job || entry.finished}`} className={`round-card ${entry.state}`}>
             <div className="round-head">
               <strong className="round-badge">第 {entry.round} 轮</strong>
-              <span className={`round-status ${entry.state === 'failed' ? 'failed' : entry.findings.length ? 'warn' : 'ok'}`}>
-                {entry.state === 'failed' ? '评审失败' : entry.findings.length ? `${entry.findings.length} 条建议` : '无发现'}
+              <span className={`round-status ${entry.state === 'failed' ? 'failed' : roundOpen ? 'warn' : 'ok'}`}>
+                {entry.state === 'failed' ? '评审失败' : !entry.findings.length ? '无发现' : !roundOpen ? `已解决 ${roundResolved} 条` : roundResolved ? `${roundOpen} 待解决 · ${roundResolved} 已解决` : `${entry.findings.length} 条建议`}
               </span>
               {entry.automatic !== undefined && <span className="round-tag">{entry.automatic ? '自动' : '手动'}</span>}
               {entry.state === 'done' && entry.findings.length > 0 && entry.published !== undefined && <span className="round-tag">{entry.published ? '已发布评论' : '仅本地'}</span>}
@@ -335,9 +337,10 @@ function PrHistory({ item }: { item: WorkItem }) {
             {!!entry.findings.length && <details className="round-findings" open={reversedIndex === 0}>
               <summary><ChevronDown size={14} />本轮建议（{entry.findings.length}）</summary>
               <div className="round-finding-items">
-                {entry.findings.map((finding, findingIndex) => <div className="round-finding-row" key={findingIndex}>
+                {entry.findings.map((finding, findingIndex) => <div className={`round-finding-row ${finding.resolved ? 'resolved' : ''}`} key={findingIndex}>
                   <span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span>
                   <code>{finding.file}:{finding.line}</code>
+                  {finding.resolved && <span className="finding-resolution">{findingResolutionLabel(finding.resolution)}</span>}
                   <span>{finding.text}</span>
                 </div>)}
               </div>
@@ -420,12 +423,24 @@ function Summary({ item }: { item: WorkItem }) {
     {isWork(item) && item.description && <><h3>任务描述</h3><p>{item.description}</p></>}
     {!isWork(item) && item.description && <details className="fold"><summary><ChevronDown size={15} />PR 描述</summary><p>{item.description}</p></details>}
     {item.reviewReports ? <ReviewBreakdown item={item} /> : item.summary && <><h3><Sparkles size={16} />Codex 结论</h3><p>{item.summary}</p></>}
-    {!!item.findings?.length && <h3>评审建议 · {item.findings.length}</h3>}
-    {item.findings?.map((finding, index) => <article className="finding" key={index}>
-      <div className="file-line"><span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span><FileCode2 size={14} />{finding.file}:{finding.line}</div>
-      {finding.reviewers && <small className="finding-models">{item.reviewReports?.filter(report => finding.reviewers?.includes(report.reviewer)).map(reviewerName).join(' · ')}</small>}
-      <p>{finding.text}</p>
-    </article>)}
+    {!!item.findings?.length && (() => {
+      const open = openFindings(item)
+      const resolved = resolvedFindings(item)
+      const ordered = [...open, ...resolved]
+      return <>
+        <h3>{resolved.length ? open.length ? `评审建议 · ${open.length} 待解决 · ${resolved.length} 已解决` : `评审建议 · 全部已解决 (${resolved.length})` : `评审建议 · ${item.findings.length}`}</h3>
+        {ordered.map((finding, index) => <article className={`finding ${finding.resolved ? 'resolved' : ''}`} key={finding.marker || index}>
+          <div className="file-line">
+            <span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span>
+            <FileCode2 size={14} />{finding.file}:{finding.line}
+            {finding.resolved && <span className="finding-resolution"><Check size={12} />{findingResolutionLabel(finding.resolution)}</span>}
+            {finding.link && <a className="link finding-link" href={finding.link} target="_blank" rel="noreferrer">原评论 ↗</a>}
+          </div>
+          {finding.reviewers && <small className="finding-models">{item.reviewReports?.filter(report => finding.reviewers?.includes(report.reviewer)).map(reviewerName).join(' · ')}</small>}
+          <p>{finding.text}</p>
+        </article>)}
+      </>
+    })()}
     {item.checkResult && <div className="info-strip"><CheckCheck size={16} />{item.checkResult}</div>}
     {!['running', 'queued', 'failed', 'waiting'].includes(item.state) && item.note && <div className="subtle">{item.note}</div>}
   </div>

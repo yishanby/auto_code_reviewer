@@ -9,6 +9,7 @@ export interface Feed {
   tasks: WorkItem[]
   tasksRead: boolean
   warning?: string
+  findingThreads?: Map<string, Comment[]>
 }
 
 export interface PlatformClient {
@@ -18,6 +19,7 @@ export interface PlatformClient {
   commits?: (item: WorkItem, signal?: AbortSignal) => Promise<CommitEntry[]>
   sync: (project: Project, settings: Settings, tracked?: ReadonlySet<string>, signal?: AbortSignal) => Promise<Feed>
   reviewDetails?: (item: WorkItem) => Promise<Pick<WorkItem, 'description' | 'comments' | 'checks' | 'updated'>>
+  reviewThreads?: (item: WorkItem) => Promise<Comment[]>
   checkHead: (item: WorkItem) => Promise<string>
   waitForQuota?: (signal?: AbortSignal) => Promise<void>
   review: (item: WorkItem, body: string, location?: Pick<Finding, 'file' | 'line'>) => Promise<void>

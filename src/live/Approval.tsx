@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUpRight, Check, CircleAlert, UserRoundCheck } from 'lucide-react'
-import { batchApprovalBlocker, buildStatus, canReviewComment, currentReview, needsApproval, platformName, reviewRounds, type ApprovalPrompt, type WorkItem } from '../../shared/model'
+import { batchApprovalBlocker, buildStatus, canReviewComment, currentReview, needsApproval, openFindings, platformName, resolvedFindings, reviewRounds, type ApprovalPrompt, type WorkItem } from '../../shared/model'
 import { ApprovalBadge } from '../ApprovalBadge'
 import { BuildState, Dialog } from '../ui'
 import { Pill } from './Common'
@@ -179,7 +179,15 @@ export function ManualVote({ item, approval }: { item: WorkItem; approval?: Appr
     {item.myApproval === 'previous' && <p>上一次批准针对的是旧提交。</p>}
     {sourceOnly ? <p>当前项目不允许远端写入。要在这里手动批准，请为仓库启用「仅发布评论」或「自动发布」。</p>
       : <p>{needsApproval(item) ? `${item.reviewReports?.length || 1} 个模型未发现问题。` : ''}只有你确认后才会批准，不会自动合并。</p>}
-    {(item.findings?.length || check === 'failed' || check === 'running' || item.conflict) ? <p className="vote-warning"><CircleAlert size={14} />{[item.findings?.length ? `${item.findings.length} 条评审建议` : '', check === 'failed' ? '检查失败' : check === 'running' ? '检查尚未结束' : '', item.conflict ? '存在合并冲突' : ''].filter(Boolean).join(' · ')}</p> : null}
+    {(() => {
+      const open = openFindings(item).length
+      const resolved = resolvedFindings(item).length
+      const warnings = [open ? `${open} 条未解决评审建议` : '', check === 'failed' ? '检查失败' : check === 'running' ? '检查尚未结束' : '', item.conflict ? '存在合并冲突' : ''].filter(Boolean)
+      return <>
+        {warnings.length > 0 && <p className="vote-warning"><CircleAlert size={14} />{warnings.join(' · ')}</p>}
+        {!open && resolved > 0 && <p className="subtle">{resolved} 条评审建议已在远端标记解决，请核对回复后再决定是否批准。</p>}
+      </>
+    })()}
     {!sourceOnly && confirmation && (valid ? <div className="confirm-vote">
       <p>确认以 <strong>{confirmation.actor}</strong> 的身份，在 {platformName[item.platform]} 批准 <strong>{project.slug} #{item.number}</strong> 的提交 <code>{confirmation.head.slice(0, 12)}</code>？</p>
       <div><button className="btn small" onClick={() => setConfirmation(undefined)}>取消</button><button className="btn small primary" onClick={confirm} disabled={busy}>确认 Approve</button></div>

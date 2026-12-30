@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { allowsWorkflow, autoReviews, commitUrl, type Build, type CommitEntry, type Project, type Settings, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, autoReviews, commitUrl, type Build, type Comment, type CommitEntry, type Project, type Settings, type WorkItem } from '../../shared/model'
 import { azureCooldown, date, description, initialize, marker, prId, transport, webLink, type PlatformClient, type Transport } from './api'
 import { hash, InputError, messageOf } from '../system'
 
@@ -140,6 +140,46 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
     }
   }
 
+  function azureThreadStatus(value: string | number | null | undefined): Comment['threadStatus'] {
+    if (value === 1) return 'active'
+    if (value === 2) return 'fixed'
+    if (value === 3) return 'wontFix'
+    if (value === 4) return 'closed'
+    if (value === 5) return 'byDesign'
+    if (value === 6) return 'pending'
+    if (typeof value !== 'string') return undefined
+    const normalized = value.trim().toLowerCase()
+    if (normalized === 'active') return 'active'
+    if (normalized === 'fixed') return 'fixed'
+    if (normalized === 'wontfix') return 'wontFix'
+    if (normalized === 'closed') return 'closed'
+    if (normalized === 'bydesign') return 'byDesign'
+    if (normalized === 'pending') return 'pending'
+    return undefined
+  }
+
+  function parseThreads(notes: unknown, number: number, repo: Project) {
+    const comments: Comment[] = []
+    let latest = 0
+    for (const group of unwrap(thread, notes)) {
+      if (group.isDeleted) continue
+      const threadStatus = azureThreadStatus(group.status)
+      const rawStatus = typeof group.status === 'string' ? group.status.trim().toLowerCase() : group.status
+      const resolved = !!rawStatus && !['active', 'pending', 'unknown', 0, 1, 6].includes(rawStatus)
+      const location = group.threadContext?.filePath || 'PR 评论'
+      const line = group.threadContext?.rightFileStart?.line
+      for (const note of group.comments) {
+        const time = date(note.lastUpdatedDate ?? note.publishedDate)
+        latest = Math.max(latest, time)
+        if (note.isDeleted || !note.content || !note.author || !['text', 1, undefined].includes(note.commentType)) continue
+        comments.push({ id: `${group.id}:${note.id}`, thread: String(group.id), author: display(note.author), body: description(note.content),
+          updated: time, resolved, ...(threadStatus ? { threadStatus } : {}), incoming: !resolved && !isMine(note.author, repo) && !marker(note.content),
+          location: line ? `${location}:${line}` : location, link: `${prLink(number)}?discussionId=${group.id}` })
+      }
+    }
+    return { comments, latest }
+  }
+
   async function readPull(number: number, repo: Project, warn?: (message: string) => void, beforeDetails?: () => Promise<void>) {
     if (!repo.remoteId || !repo.viewer || !repo.account) throw new Error('请先同步仓库身份。')
     const optional = async (endpoint: string, message: string) => {
@@ -160,20 +200,9 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
       optional(`${path(number)}/statuses?latestOnly=true`, '缺少 PR 状态读取权限或状态服务暂不可用。'),
       optional(`${projectPath}/_apis/build/builds?branchName=${encodeURIComponent(`refs/pull/${number}/merge`)}&repositoryId=${encodeURIComponent(repo.remoteId)}&repositoryType=TfsGit&$top=20`, '无法读取流水线，请检查 Build 读取权限。'),
     ])
-    for (const group of unwrap(thread, notes)) {
-      if (group.isDeleted) continue
-      const resolved = !!group.status && !['active', 'pending', 'unknown', 1, 6].includes(group.status)
-      const location = group.threadContext?.filePath || 'PR 评论'
-      const line = group.threadContext?.rightFileStart?.line
-      for (const note of group.comments) {
-        const time = date(note.lastUpdatedDate ?? note.publishedDate)
-        item.updated = Math.max(item.updated, time)
-        if (note.isDeleted || !note.content || !note.author || !['text', 1, undefined].includes(note.commentType)) continue
-        item.comments.push({ id: `${group.id}:${note.id}`, thread: String(group.id), author: display(note.author), body: description(note.content),
-          updated: time, resolved, incoming: !resolved && !isMine(note.author, repo) && !marker(note.content),
-          location: line ? `${location}:${line}` : location, link: `${prLink(number)}?discussionId=${group.id}` })
-      }
-    }
+    const parsed = parseThreads(notes, number, repo)
+    item.comments.push(...parsed.comments)
+    item.updated = Math.max(item.updated, parsed.latest)
     const definitions = new Set<number>()
     for (const build of unwrap(buildSchema, builds)) {
       if (definitions.has(build.definition.id)) continue
@@ -282,6 +311,10 @@ export function azure(project: Project, settings: Settings, api: Transport = tra
         throw new Error('PR 状态或版本已变化，请先重新同步。')
       }
       return { description: fresh.description, comments: fresh.comments, checks: fresh.checks, updated: fresh.updated }
+    },
+    async reviewThreads(item) {
+      const notes = await request(`${path(item.number)}/threads`)
+      return parseThreads(notes, item.number, project).comments
     },
     waitForQuota: waitForAzureQuota,
     async sync(_project, _settings, tracked, signal) {

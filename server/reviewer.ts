@@ -1,10 +1,79 @@
-import { autoReviews, legacyReviewEntry, recentReviewActivity, reviewBlocker, reviewToken, reviewWindowDays, type ReviewHistoryEntry, type Settings, type TaskRun, type WorkItem } from '../shared/model'
+import { autoReviews, legacyReviewEntry, openFindings, recentReviewActivity, resolvedFindings, reviewBlocker, reviewToken, reviewWindowDays, type Comment, type Finding, type FindingResolution, type ReviewHistoryEntry, type Settings, type TaskRun, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewReport } from '../shared/review'
 import type { AssistantOutput } from './codex'
 import type { PlatformClient } from './providers/api'
 import { assertHead, once } from './publish'
 import type { Store } from './store'
 import { hash } from './system'
+
+const markerPattern = /<!--\s*reviewflow:([a-f0-9]{24})\s*-->/i
+
+export function findingMarker(itemId: string, token: string, index: number) {
+  return hash(`review:${itemId}:${token}:finding:${index}`).slice(0, 24)
+}
+
+function commentResolution(comment: Comment): FindingResolution | undefined {
+  if (!comment.resolved) return undefined
+  if (comment.threadStatus && comment.threadStatus !== 'active' && comment.threadStatus !== 'pending') return comment.threadStatus
+  return 'resolved'
+}
+
+export function syncFindingResolutions(item: WorkItem, comments: Comment[] = item.comments): Pick<WorkItem, 'findings' | 'reviewHistory' | 'note'> {
+  if (item.kind !== 'review' || !item.findings?.length || !comments.length) {
+    return { findings: item.findings, reviewHistory: item.reviewHistory, note: item.note }
+  }
+  const byMarker = new Map<string, { resolved: boolean; resolution?: FindingResolution; thread?: string; link?: string }>()
+  for (const comment of comments) {
+    const trimmed = comment.body.trimStart()
+    if (!/^\[ReviewFlow\]/i.test(trimmed)) continue
+    const match = markerPattern.exec(comment.body)
+    if (!match) continue
+    const id = match[1].toLowerCase()
+    if (byMarker.has(id)) continue
+    byMarker.set(id, {
+      resolved: comment.resolved,
+      resolution: commentResolution(comment),
+      thread: comment.thread || undefined,
+      link: comment.link,
+    })
+  }
+  if (!byMarker.size) return { findings: item.findings, reviewHistory: item.reviewHistory, note: item.note }
+  const token = item.reviewed || reviewToken(item)
+  let matchedCount = 0
+  const findings: Finding[] = item.findings.map((finding, index) => {
+    const markerId = (finding.marker || findingMarker(item.id, token, index)).toLowerCase()
+    const remote = byMarker.get(markerId)
+    if (!remote) return finding
+    matchedCount++
+    const next: Finding = {
+      ...finding,
+      marker: markerId,
+      resolved: remote.resolved,
+      ...(remote.thread ? { thread: remote.thread } : {}),
+      ...(remote.link ? { link: remote.link } : {}),
+    }
+    if (remote.resolved) next.resolution = remote.resolution ?? 'resolved'
+    else delete next.resolution
+    return next
+  })
+  if (!matchedCount) return { findings: item.findings, reviewHistory: item.reviewHistory, note: item.note }
+  let reviewHistory = item.reviewHistory
+  if (reviewHistory?.length) {
+    const historyIndex = reviewHistory.findLastIndex(entry => entry.state === 'done' && entry.token === token && entry.findings.length === findings.length)
+    if (historyIndex >= 0) {
+      reviewHistory = reviewHistory.map((entry, idx) => idx === historyIndex ? { ...entry, findings } : entry)
+    }
+  }
+  let note = item.note
+  if (item.state === 'done') {
+    const open = openFindings({ findings }).length
+    const resolved = resolvedFindings({ findings }).length
+    if (open === 0 && resolved > 0) note = `${resolved} 条评审建议已全部解决`
+    else if (resolved > 0) note = `${open} 条待解决 · ${resolved} 条已解决`
+    else if (/已全部解决|待解决/.test(note)) note = `${findings.length} 条评审建议已发布`
+  }
+  return { findings, reviewHistory, note }
+}
 
 export function reviewSkipReason(item: WorkItem, settings: Settings) {
   const blocker = reviewBlocker(item)
@@ -152,6 +221,7 @@ export async function completeReview({ store, item, job, client, commenting, sta
   const summary = [result.summary, ...result.findings.map(finding => `${finding.priority} · ${finding.file}:${finding.line} — ${finding.text}`)].join('\n\n')
   store.message(item.session, 'codex', summary, item.head)
   let published = false
+  let finalFindings = result.findings
   if (client && commenting && result.findings.length) {
     const comments = reviewComments(result, diff)
     // Keep the old revision receipt so a previously published summary is never replayed as individual threads.
@@ -159,13 +229,14 @@ export async function completeReview({ store, item, job, client, commenting, sta
     const id = hash(key)
     const previous = store.get('publication', id)
     const plan = hash(JSON.stringify(comments))
+    finalFindings = result.findings.map((finding, index) => ({ ...finding, marker: findingMarker(item.id, token, index) }))
     if (previous?.state === 'sent') {
       const note = '本版本已有评审评论，未重复发布'
       const reviewHistory = appendHistory(store, item, {
         token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
-        summary: result.summary, findings: result.findings, reports, published: true, automatic: job?.automatic, job: job?.id,
+        summary: result.summary, findings: finalFindings, reports, published: true, automatic: job?.automatic, job: job?.id,
       })
-      return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary, reviewHistory } }
+      return { state: 'done' as const, note, patch: { ...patch, findings: finalFindings, reviewed: token, summary: result.summary, reviewHistory } }
     }
     if (previous && previous.plan !== plan) throw new Error('上次发布结果未确认或评审内容已变化，请先核对平台评论。')
     for (const [index, { body, location }] of comments.entries()) {
@@ -182,10 +253,10 @@ export async function completeReview({ store, item, job, client, commenting, sta
     store.put('publication', { id, state: 'sent' })
     published = true
   }
-  const note = result.findings.length ? `${result.findings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings'
+  const note = finalFindings.length ? `${finalFindings.length} 条评审建议${commenting ? '已发布' : ' · 仅本地'}` : 'No findings'
   const reviewHistory = appendHistory(store, item, {
     token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
-    summary: result.summary, findings: result.findings, reports, published, automatic: job?.automatic, job: job?.id,
+    summary: result.summary, findings: finalFindings, reports, published, automatic: job?.automatic, job: job?.id,
   })
-  return { state: 'done' as const, note, patch: { ...patch, reviewed: token, summary: result.summary, reviewHistory } }
+  return { state: 'done' as const, note, patch: { ...patch, findings: finalFindings, reviewed: token, summary: result.summary, reviewHistory } }
 }

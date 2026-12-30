@@ -122,12 +122,12 @@ function adapt(project: Project, data: z.infer<typeof pull>, current: string): W
   const approvals = new Map<string, boolean>()
   let myApproval: WorkItem['myApproval'] = data.reviews.pageInfo?.hasPreviousPage ? 'unknown' : 'pending'
   const comments: Comment[] = []
-  function note(row: z.infer<typeof commentSchema>, thread: string, location: string, resolved: boolean) {
+  function note(row: z.infer<typeof commentSchema>, thread: string, location: string, resolved: boolean, threadStatus?: Comment['threadStatus']) {
     const body = description(row.body)
     if (!body.trim() || row.state === 'PENDING') return
     const name = row.author?.login ?? 'unknown'
     const incoming = !resolved && !!row.author && name.toLowerCase() !== current.toLowerCase() && !marker(body)
-    comments.push({ id: row.id, thread, author: name, body, location, updated: date(row.updatedAt ?? undefined), incoming, resolved, link: webLink(row.url) })
+    comments.push({ id: row.id, thread, author: name, body, location, updated: date(row.updatedAt ?? undefined), incoming, resolved, ...(threadStatus ? { threadStatus } : {}), link: webLink(row.url) })
   }
   for (const review of data.reviews.nodes) {
     if (review.author && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state ?? '')) {
@@ -137,13 +137,14 @@ function adapt(project: Project, data: z.infer<typeof pull>, current: string): W
         else myApproval = review.state === 'CHANGES_REQUESTED' ? 'changes' : 'pending'
       }
     }
-    note(review, '', '评审意见', review.state === 'DISMISSED')
+    note(review, '', '评审意见', review.state === 'DISMISSED', review.state === 'DISMISSED' ? 'resolved' : 'active')
   }
-  for (const discussion of data.comments.nodes) note(discussion, '', 'PR 评论', false)
+  for (const discussion of data.comments.nodes) note(discussion, '', 'PR 评论', false, 'active')
   for (const thread of data.reviewThreads.nodes) {
     const root = thread.comments.nodes[0]?.databaseId
     const line = thread.line ?? thread.originalLine
-    for (const row of thread.comments.nodes) note(row, root ? String(root) : '', `${thread.path}${line ? `:${line}` : ''}`, thread.isResolved || thread.isOutdated)
+    const threadStatus: Comment['threadStatus'] = thread.isResolved ? 'resolved' : thread.isOutdated ? 'outdated' : 'active'
+    for (const row of thread.comments.nodes) note(row, root ? String(root) : '', `${thread.path}${line ? `:${line}` : ''}`, thread.isResolved || thread.isOutdated, threadStatus)
   }
   const requests = data.reviewRequests?.nodes.flatMap(({ requestedReviewer: reviewer }) =>
     reviewer?.login || reviewer?.name || (reviewer?.__typename === 'Team' ? '团队（名称不可见）' : [])) ?? []

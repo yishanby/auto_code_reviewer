@@ -582,3 +582,28 @@ test('Azure and GitHub providers load PR commit history with iteration numbers a
   assert.equal(ghCommits[0].author, 'Octocat')
   assert.equal(ghCommits[0].url, `https://github.com/acme/repo/commit/${'d'.repeat(40)}`)
 })
+
+test('Azure reviewThreads parses thread statuses cleanly for lightweight resolution sync', async () => {
+  const adoItem = review(azureRepo, { number: 42 })
+  const calls: string[] = []
+  const client = azure({ ...azureRepo, account: person.id, viewer: person.id }, settings, async path => {
+    calls.push(path)
+    return {
+      value: [
+        { id: 10, status: 'Closed', threadContext: { filePath: '/src/a.ts', rightFileStart: { line: 4 } }, comments: [{ id: 1, content: '[ReviewFlow] Code Review\n\n<!-- reviewflow:aaaaaaaaaaaaaaaaaaaaaaaa -->', author: person, publishedDate: '2026-12-30T10:00:00Z' }] },
+        { id: 11, status: 'WontFix', threadContext: { filePath: '/src/b.ts', rightFileStart: { line: 8 } }, comments: [{ id: 1, content: '[ReviewFlow] Code Review\n\n<!-- reviewflow:bbbbbbbbbbbbbbbbbbbbbbbb -->', author: person, publishedDate: '2026-12-30T10:01:00Z' }] },
+        { id: 12, status: 2, comments: [{ id: 1, content: '[ReviewFlow] Code Review\n\n<!-- reviewflow:cccccccccccccccccccccccc -->', author: person, publishedDate: '2026-12-30T10:02:00Z' }] },
+        { id: 13, status: 'active', comments: [{ id: 1, content: '[ReviewFlow] Code Review\n\n<!-- reviewflow:dddddddddddddddddddddddd -->', author: person, publishedDate: '2026-12-30T10:03:00Z' }] },
+      ],
+    }
+  })
+  const comments = await client.reviewThreads!(adoItem)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0], /\/pullrequests\/42\/threads\?api-version=7\.1$/)
+  assert.deepEqual(comments.map(c => [c.thread, c.resolved, c.threadStatus]), [
+    ['10', true, 'closed'],
+    ['11', true, 'wontFix'],
+    ['12', true, 'fixed'],
+    ['13', false, 'active'],
+  ])
+})
