@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, ArrowUp, Bell, Check, CheckCheck, ChevronDown, CircleAlert, CodeXml, Copy, FileCode2, FolderGit2, GitBranch, GitCommitHorizontal, History, Link2, LoaderCircle, LockKeyhole, MessageSquare, RefreshCw, Search, Sparkles, UserRoundCheck } from 'lucide-react'
-import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, findingResolutionLabel, isWork, label, modeName, openFindings, resolvedFindings, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
+import { activeReviewRule, buildStatus, canComment, canEdit, canReviewComment, commitUrl, compareFindings, findingResolutionLabel, isWork, label, modeName, openFindings, resolvedFindings, reviewRounds, type CommitEntry, type ConversationLink, type DiffPreview, type LocalConversation, type Message, type ReviewFlightEval, type ReviewHistoryEntry, type WorkItem } from '../../shared/model'
 import { reviewers, reviewerName, reviewFocusLabel } from '../../shared/review'
 import { timeAgo } from '../domain'
 import { BuildState, Dialog, Empty, Select } from '../ui'
@@ -215,6 +215,54 @@ function Changes({ item }: { item: WorkItem }) {
   </div>
 }
 
+function formatDuration(ms: number) {
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function FlightEvalCard({ evaluation }: { evaluation?: ReviewFlightEval }) {
+  if (!evaluation) return null
+  const { baseline, ocr, overlap, effort } = evaluation
+  const baselineHitRate = baseline.findings.length ? `${baseline.inlineMatches}/${baseline.findings.length}` : '—'
+  const ocrHitRate = ocr.findings.length ? `${ocr.inlineMatches}/${ocr.findings.length}` : '—'
+  return <section className="flight-eval" aria-label="Flight 对比评估">
+    <div className="flight-eval-head">
+      <strong><Sparkles size={15} />Flight A/B 对比评估（原生 vs OCR）</strong>
+      <span className="round-tag">OCR effort: {effort}</span>
+      <span className="round-tag">仅原生发帖 · OCR Shadow</span>
+    </div>
+    <div className="flight-overlap">
+      <span className="delta-pill fixed">共识发现 {overlap.shared}</span>
+      <span className="delta-pill open">仅原生发现 {overlap.baselineOnly}</span>
+      <span className="delta-pill added">仅 OCR 发现 {overlap.ocrOnly}</span>
+    </div>
+    <table className="flight-table">
+      <thead><tr><th>指标</th><th>原生通道 (Control)</th><th>OCR 通道 (Treatment)</th></tr></thead>
+      <tbody>
+        <tr><td>状态</td><td>{baseline.state === 'done' ? '完成' : baseline.state === 'waiting' ? '待确认' : '失败'}</td><td>{ocr.state === 'done' ? '完成' : ocr.state === 'waiting' ? '待确认' : '失败'}</td></tr>
+        <tr><td>耗时</td><td>{formatDuration(baseline.durationMs)}</td><td>{formatDuration(ocr.durationMs)}</td></tr>
+        <tr><td>发现数 (P1/P2/P3)</td><td>{baseline.findings.length} ({baseline.priorityCounts.P1}/{baseline.priorityCounts.P2}/{baseline.priorityCounts.P3})</td><td>{ocr.findings.length} ({ocr.priorityCounts.P1}/{ocr.priorityCounts.P2}/{ocr.priorityCounts.P3})</td></tr>
+        <tr><td>行内精确命中</td><td>{baselineHitRate}</td><td>{ocrHitRate}</td></tr>
+        {(ocr.totalTokens !== undefined || ocr.filesReviewed !== undefined) && (
+          <tr><td>OCR 覆盖 / Token</td><td>—</td><td>{ocr.filesReviewed ?? '?'} 文件 · {ocr.totalTokens?.toLocaleString() ?? '—'} tokens</td></tr>
+        )}
+      </tbody>
+    </table>
+    {ocr.error && <p className="error" role="alert">OCR Shadow 失败（未阻塞主流程）：{ocr.error}</p>}
+    {ocr.findings.length > 0 && <details className="round-findings">
+      <summary><ChevronDown size={14} />查看 OCR Shadow 发现（{ocr.findings.length}）</summary>
+      <div className="round-finding-items">
+        {ocr.findings.map((finding, index) => <div className="round-finding-row" key={index}>
+          <span className={`priority ${finding.priority.toLowerCase()}`}>{finding.priority}</span>
+          <code>{finding.file}:{finding.line}</code>
+          {finding.reviewers && <span className="round-tag">{finding.reviewers.join(', ')}</span>}
+          <span>{finding.text}</span>
+        </div>)}
+      </div>
+    </details>}
+  </section>
+}
+
 function ReviewBreakdown({ item }: { item: WorkItem }) {
   const reports = item.reviewReports
   if (!reports?.length) return null
@@ -314,6 +362,7 @@ function PrHistory({ item }: { item: WorkItem }) {
                 {entry.state === 'failed' ? '评审失败' : !entry.findings.length ? '无发现' : !roundOpen ? `已解决 ${roundResolved} 条` : roundResolved ? `${roundOpen} 待解决 · ${roundResolved} 已解决` : `${entry.findings.length} 条建议`}
               </span>
               {entry.automatic !== undefined && <span className="round-tag">{entry.automatic ? '自动' : '手动'}</span>}
+              {entry.engine && <span className="round-tag">{entry.engine === 'flight' ? 'Flight A/B' : entry.engine === 'ocr' ? 'OCR' : '原生'}</span>}
               {entry.state === 'done' && entry.findings.length > 0 && entry.published !== undefined && <span className="round-tag">{entry.published ? '已发布评论' : '仅本地'}</span>}
               <time title={new Date(entry.finished).toLocaleString()}>{timeAgo(entry.finished, time)}</time>
             </div>
@@ -333,6 +382,7 @@ function PrHistory({ item }: { item: WorkItem }) {
                 {reviewerName(report)}：{report.state === 'failed' ? '失败' : report.count ? `${report.count} 条` : '无发现'}
               </span>)}
             </div>}
+            {entry.flightEval && <FlightEvalCard evaluation={entry.flightEval} />}
             {entry.summary && <p className="round-summary">{entry.summary}</p>}
             {!!entry.findings.length && <details className="round-findings" open={reversedIndex === 0}>
               <summary><ChevronDown size={14} />本轮建议（{entry.findings.length}）</summary>
@@ -423,6 +473,7 @@ function Summary({ item }: { item: WorkItem }) {
     {isWork(item) && item.description && <><h3>任务描述</h3><p>{item.description}</p></>}
     {!isWork(item) && item.description && <details className="fold"><summary><ChevronDown size={15} />PR 描述</summary><p>{item.description}</p></details>}
     {item.reviewReports ? <ReviewBreakdown item={item} /> : item.summary && <><h3><Sparkles size={16} />Codex 结论</h3><p>{item.summary}</p></>}
+    {item.flightEval && <FlightEvalCard evaluation={item.flightEval} />}
     {!!item.findings?.length && (() => {
       const open = openFindings(item)
       const resolved = resolvedFindings(item)

@@ -9,7 +9,7 @@ import { assertHead, publishTree } from './publish'
 import { applyDecisions, discussionToken, mergeDecisions, planResponse, queueValidation, validationBatch } from './ownPr'
 import type { Ownership } from './ownership'
 import { completeReview, reviewSkipReason, syncFindingResolutions } from './reviewer'
-import { reviewPanel } from './review'
+import { buildFlightEval, reviewPanel, type FlightArmInput } from './review'
 import { identity } from './auth'
 import { Store } from './store'
 import { hash, InputError, messageOf } from './system'
@@ -377,7 +377,13 @@ export class Worker {
         this.finish(job, 'done', '已更新远端 PR', { ...stats, checkResult: verification, state: 'done', source: work ? branch : item.source, head: published.sha, updated: Date.now(), fixToken: published.sha })
         return
       }
-      const ask = async (kind: TaskRun['kind'], canWrite: boolean, instruction: string, comments: Comment[] = []) => {
+      const ask = async (
+        kind: TaskRun['kind'],
+        canWrite: boolean,
+        instruction: string,
+        comments: Comment[] = [],
+        options?: { engine?: 'native' | 'ocr'; ocrEffort?: 'low' | 'medium' | 'high'; shadow?: boolean; onReports?: (reports: ReviewReport[]) => void },
+      ) => {
         assertCurrent()
         if (canWrite && verifyOwner) {
           await verifyOwner()
@@ -390,14 +396,15 @@ export class Worker {
         if (original) await verifyLinkedTree(project, item, original.cwd)
         const before = !canWrite && tree ? await changesDigest(tree) : undefined
         assertCurrent()
+        const engine = options?.engine ?? 'native'
         const invoke = (pass?: ReviewPass) => {
           const session = pass ? `${item.session}:review:${hash(JSON.stringify([pass.reviewer, pass.model, pass.focus]))}` : item.session
           return this.assistant({
-            item, cwd, kind, writable: canWrite, instruction, comments, patch, signal, pass,
-            history: pass ? [] : this.store.messages(item.session, 12),
-            thread: pass?.reviewer === 'opus' ? undefined : original?.thread ?? this.store.threadFor(session, project.id, canWrite),
-            onStage: name => { if (!pass) stage(name) }, onThread: thread => {
-              if (signal.aborted || pass?.reviewer === 'opus') return
+            item, cwd, kind, writable: canWrite, instruction, comments, patch, signal, pass, engine, ocrEffort: options?.ocrEffort,
+            history: pass || engine === 'ocr' ? [] : this.store.messages(item.session, 12),
+            thread: pass?.reviewer === 'opus' || engine === 'ocr' ? undefined : original?.thread ?? this.store.threadFor(session, project.id, canWrite),
+            onStage: name => { if (!pass && !options?.shadow) stage(name) }, onThread: thread => {
+              if (signal.aborted || pass?.reviewer === 'opus' || engine === 'ocr' || options?.shadow) return
               if (!original) this.store.rememberThread(session, project.id, canWrite, thread)
               if (pass) return
               active = { ...active, thread }
@@ -405,11 +412,14 @@ export class Worker {
             },
           })
         }
-        if (!passes) stage(`Codex · ${jobNames[kind]}${original ? ' · 原开发会话' : ''}`)
+        if (!passes && !options?.shadow) stage(`${engine === 'ocr' ? 'OCR' : 'Codex'} · ${jobNames[kind]}${original ? ' · 原开发会话' : ''}`)
         const output = passes ? await reviewPanel(passes, invoke, progress => {
+          options?.onReports?.(progress)
+          if (options?.shadow) return
           reports = progress
           const pending = progress.filter(report => report.state === 'running')
-          stage(pending.length ? `评审 ${progress.length - pending.length}/${progress.length} · ${pending.map(reviewerName).join('、')}` : '正在汇总评审结果')
+          const prefix = engine === 'ocr' ? 'OCR 评审' : '评审'
+          stage(pending.length ? `${prefix} ${progress.length - pending.length}/${progress.length} · ${pending.map(reviewerName).join('、')}` : '正在汇总评审结果')
         }) : await invoke()
         assertCurrent()
         if (original) {
@@ -438,10 +448,40 @@ export class Worker {
           await assertHead(this.clientFor(project, settings), item)
           assertCurrent()
         }
-        const result = await ask('review', false, job.input)
+        const ocrMode = settings.ocrMode ?? 'off'
+        const ocrEffort = settings.ocrEffort ?? 'medium'
+        let result: AssistantOutput
+        let flightEval: WorkItem['flightEval']
+        let engine: 'native' | 'ocr' | 'flight' = ocrMode === 'on' ? 'ocr' : ocrMode === 'flight' ? 'flight' : 'native'
+        if (ocrMode === 'flight') {
+          stage('Flight 对比评审 · 原生 + OCR 并行')
+          const baselineStart = Date.now()
+          let baselineDuration = 0
+          let ocrReports: ReviewReport[] | undefined
+          const ocrStart = Date.now()
+          const baselinePromise = ask('review', false, job.input, [], { engine: 'native' }).then(res => {
+            baselineDuration = Date.now() - baselineStart
+            return res
+          })
+          const ocrPromise: Promise<FlightArmInput> = ask('review', false, job.input, [], {
+            engine: 'ocr', ocrEffort, shadow: true, onReports: progress => { ocrReports = progress },
+          }).then(
+            res => ({ result: res, reports: ocrReports, durationMs: Date.now() - ocrStart }),
+            error => ({ reports: ocrReports, durationMs: Date.now() - ocrStart, error: messageOf(error) }),
+          )
+          const [baselineResult, ocrArm] = await Promise.all([baselinePromise, ocrPromise])
+          result = baselineResult
+          flightEval = buildFlightEval({
+            head: item.head, effort: ocrEffort, diff: patch,
+            baseline: { result: baselineResult, reports, durationMs: baselineDuration },
+            ocr: ocrArm,
+          })
+        } else {
+          result = await ask('review', false, job.input, [], { engine: ocrMode === 'on' ? 'ocr' : 'native', ocrEffort })
+        }
         assertCurrent()
         const client = project.platform !== 'local' ? this.clientFor(project, settings) : undefined
-        const outcome = await completeReview({ store: this.store, item, job, client, commenting, stage, assertCurrent, refresh: this.refresh, diff: patch, signal }, result, reports)
+        const outcome = await completeReview({ store: this.store, item, job, client, commenting, engine, flightEval, stage, assertCurrent, refresh: this.refresh, diff: patch, signal }, result, reports)
         assertCurrent()
         if (outcome.state === 'waiting') return wait(result, outcome.patch)
         return this.finish(job, outcome.state, outcome.note, { ...stats, ...outcome.patch })

@@ -173,6 +173,11 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 - 同一版本的各模型并行只读评审。向所选模型提供 PR 元数据、差异、本轮补充以及 `.agents/skills/code-review/SKILL.md` 的全维度评审方法论，不注入工作台的整段对话。Codex 分别按 PR 和模型复用独立线程，可在只读工作树内检查调用方与测试。Claude Code 只评审传入的差异，不开放内置文件和执行工具，不保存 CLI 会话；差异超过 90,000 个字符时明确失败而非截断判定。
 - 点 PR 查看每个模型的进度、结论和建议来源。有模型失败或等待回答时不发布、不显示待批准，已完成的分项仍可查看。失败后可更正模型 ID 或取消勾选不可用的模型，再点「重试」重新运行整轮；不会静默换模型。
 - 所有分项完成后按仓库权限逐条发布英文评论。每个 finding 独立成帖，不同模型即使提出相同问题也各自保留优先级和讨论串。能匹配到当前差异右侧新增行时发布行内评论，否则发布带文件和行号的独立 PR 评论。不另发汇总，也不拆分已发布的旧评论。中途停止后，仅在发布内容和顺序一致时跳过已确认的评论继续；写入结果不明时先核对平台，不自动重发。
+- **评审引擎 · Open Code Review (OCR CLI) 三态开关（`OFF` / `Flight` / `ON`）**：在「自动化规则 → 我的评审」可切换：
+  - **关闭 (`off`，默认)**：使用原有原生双/三通道（Codex / Claude Code）。
+  - **Flight 对比评估 (`flight`)**：每个 PR 并行运行原生通道（Control，按仓库权限正常发布）与 OCR 通道（Treatment，Shadow 运行**不发布评论**），在 PR 详情「概览 / 历史」和「我的评审」顶部自动汇总耗时、发现数、P1/P2/P3、行内命中率、Token/覆盖率及共识/独有发现。OCR Shadow 失败不会阻塞主流程。
+  - **全量开启 (`on`)**：双/三通道全部切换为 `ocr review` 执行并按权限发布英文评论。支持 `low` / `medium` / `high` 深度，以及 `REVIEWFLOW_OCR_BIN`、`REVIEWFLOW_OCR_PROVIDER` 环境变量。
+- **远端线程状态同步**：同步 PR 时自动根据 `<!-- reviewflow:... -->` 标记把 GitHub / ADO 上 `Fixed` / `Closed` / `Won't Fix` / `By Design` / `Resolved` 状态回写到 `findings` 与当前轮次历史；远端重新打开线程时自动恢复为未解决。`No findings` 与批量审批仍严格要求模型零发现。
 
 ## 自动化权限
 
@@ -215,6 +220,8 @@ Azure DevOps 可用 `rules azure-add <project> <repository> <mode> <emails> <pas
 | `REVIEWFLOW_CODEX_BIN` | `codex` 不在 PATH 时填可执行文件绝对路径 |
 | `REVIEWFLOW_MODEL` | 默认 Codex 模型；未设置时采用本机配置。多模型评审优先使用每个角色指定的模型 ID |
 | `REVIEWFLOW_CLAUDE_BIN` | 需要 Claude Code 且 `claude` 不在 PATH 时，填可执行文件绝对路径 |
+| `REVIEWFLOW_OCR_BIN` | 需要 OCR CLI 且 `ocr` 不在 PATH 时，填可执行文件绝对路径 |
+| `REVIEWFLOW_OCR_PROVIDER` | 可选覆盖 OCR CLI 使用的 provider 名称（默认沿用本机 `ocr config`） |
 | `REVIEWFLOW_GITHUB_WEBHOOK_SECRET` | 启用 `POST /hooks/github`，验证 GitHub HMAC-SHA256 |
 | `REVIEWFLOW_ADO_WEBHOOK_SECRET` | 启用 `POST /hooks/azure`，Basic 用户名 `reviewflow`，密码为该变量 |
 

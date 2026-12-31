@@ -3,7 +3,7 @@ import {
   ChevronRight, CircleAlert, ClipboardList, FolderGit2, GitBranch, GitPullRequest, KeyRound,
   LoaderCircle, LockKeyhole, Pencil, Plus, RefreshCw, Save, Settings2, Trash2,
 } from 'lucide-react'
-import { allowsWorkflow, canComment, canEdit, canReviewComment, checkNames, label, modeName, platformName, type Checkout, type GitHubAccounts, type Mode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
+import { allowsWorkflow, canComment, canEdit, canReviewComment, checkNames, label, modeName, platformName, type Checkout, type GitHubAccounts, type Mode, type OcrEffort, type OcrMode, type Platform, type Project, type ProjectInput, type Settings, type Verification, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { repositorySlug } from '../../shared/repository'
 import { Dialog, Empty, Select, Toggle } from '../ui'
@@ -263,6 +263,36 @@ export function Automation() {
     </section>
     <section className="panel setting-block">
       <AuthorSettings />
+      <div className="rule">
+        <div>
+          <strong>评审引擎 · Open Code Review (OCR CLI)</strong>
+          <p>
+            {settings.ocrMode === 'flight'
+              ? 'Flight 对比评估：每个 PR 同时并行运行原生双/三通道（Control，正常发布）和 OCR 通道（Treatment，仅本地记录对比，绝不重复发帖）。'
+              : settings.ocrMode === 'on'
+                ? '全量开启：所有双/三通道均通过 OCR CLI 引擎执行，按原权限与英文规范发布。'
+                : '关闭：沿用原有原生 Codex / Claude Code 通道。'}
+            {' '}本机 CLI：{data.diagnostics.ocr || '检测中'}。
+          </p>
+          {(settings.ocrMode === 'flight' || settings.ocrMode === 'on') && data.diagnostics.ocr === '不可用' && (
+            <p className="error" role="alert">未检测到 ocr CLI，请先安装 @alibaba-group/open-code-review 或设置 REVIEWFLOW_OCR_BIN。</p>
+          )}
+        </div>
+        <div className="ocr-controls">
+          <Select label="OCR 评审引擎模式" value={settings.ocrMode ?? 'off'} onChange={value => update({ ocrMode: value as OcrMode })} options={[
+            { value: 'off', label: '关闭 (OFF)' },
+            { value: 'flight', label: 'Flight 对比评估' },
+            { value: 'on', label: '全量开启 (ON)' },
+          ]} />
+          {(settings.ocrMode === 'flight' || settings.ocrMode === 'on') && (
+            <Select label="OCR 评审深度" value={settings.ocrEffort ?? 'medium'} onChange={value => update({ ocrEffort: value as OcrEffort })} options={[
+              { value: 'low', label: '深度：Low（快）' },
+              { value: 'medium', label: '深度：Medium（默认）' },
+              { value: 'high', label: '深度：High（深）' },
+            ]} />
+          )}
+        </div>
+      </div>
       <div className="rule"><div><strong>仅显示自动评审范围</strong><p>默认进入「我的评审」。只显示和自动评审规则匹配、已发布且近 14 天创建或有代码提交的开放 PR。ADO 详情按需加载。</p></div>
         <Toggle label="仅显示自动评审范围" checked={!!settings.onlyAutoReviews} onChange={onlyAutoReviews => update({ onlyAutoReviews })} /></div>
       {data.projects.some(project => project.platform === 'local' && !project.sample) && rule('autoReviewLocal', '自动评审本地 Git 变更', '只适用于本地 Git 对比，不影响 GitHub 或 Azure DevOps 的 PR。')}

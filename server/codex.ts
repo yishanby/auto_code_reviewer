@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { Comment, Finding, JobKind, Message, WorkItem } from '../shared/model'
+import type { Comment, Finding, JobKind, Message, OcrEffort, WorkItem } from '../shared/model'
 import type { ReviewPass } from '../shared/review'
 import { codeReviewSkillBody } from './reviewSkill'
 import { clean, messageOf, privateDirectory, run } from './system'
@@ -13,10 +13,17 @@ const output = z.object({
 })
 
 export const outputSchema = JSON.stringify(z.toJSONSchema(output), (key, value) => key === '$schema' ? undefined : value)
-export type AssistantOutput = Omit<z.infer<typeof output>, 'findings'> & { findings: Finding[] }
+export interface ReviewRunMeta {
+  totalTokens?: number
+  filesReviewed?: number
+  coverageComplete?: boolean
+}
+export type AssistantOutput = Omit<z.infer<typeof output>, 'findings'> & { findings: Finding[]; meta?: ReviewRunMeta }
 export interface AssistantRequest {
   kind: JobKind
   pass?: ReviewPass
+  engine?: 'native' | 'ocr'
+  ocrEffort?: OcrEffort
   probe?: boolean
   cwd: string
   writable: boolean

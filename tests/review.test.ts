@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { allFindingsResolved, compareFindings, currentReview, findingResolutionLabel, needsApproval, noFindings, openFindings, resolvedFindings, reviewRounds, reviewToken } from '../shared/model'
+import { allFindingsResolved, compareFindings, currentReview, findingResolutionLabel, needsApproval, noFindings, openFindings, resolvedFindings, reviewRounds, reviewToken, summarizeFlightEvals } from '../shared/model'
 import { defaultPasses, planIssue, reviewFocus, reviewFocusLabel, type ReviewPass, type ReviewReport } from '../shared/review'
 import { claudeReviewArgs, localClaude, parseClaudeResult } from '../server/claude'
 import { parseResult, promptFor, type AssistantRequest } from '../server/codex'
+import { buildOcrRuleFile, ocrReviewArgs, parseOcrOutput } from '../server/ocr'
 import { ingestPr, reconcile } from '../server/reconcile'
-import { reviewPanel } from '../server/review'
+import { buildFlightEval, reviewPanel } from '../server/review'
 import { completeReview, findingMarker, isEnglishProse, stripCodeSpans, syncFindingResolutions } from '../server/reviewer'
 import { codeReviewSkillBody } from '../server/reviewSkill'
 import { hash } from '../server/system'
@@ -395,4 +396,92 @@ test('remote thread resolutions sync to findings via markers, handle reopen, and
   assert.equal(afterReopen.findings![0].resolved, false)
   assert.equal(afterReopen.findings![0].resolution, undefined)
   assert.equal(afterReopen.note, '1 条待解决 · 2 条已解决')
+})
+
+test('OCR output parser maps severities, enforces coverage gate, and builds English rule/CLI args', () => {
+  const parsed = parseOcrOutput(JSON.stringify({
+    status: 'complete',
+    summary: { files_reviewed: 2, comments: 3, total_tokens: 14500, budget_exceeded: false },
+    manifest: { terminal_state: 'complete', coverage: { selected: [{}, {}], completed: [{}, {}], failed: [], excluded: [] } },
+    comments: [
+      { path: './src\\a.ts', start_line: 12, end_line: 14, severity: 'critical', category: 'bug', content: 'P1: Off-by-one read past array bounds.' },
+      { path: 'src/b.ts', start_line: 0, end_line: 9, severity: 'medium', category: 'performance', content: 'Repeated regex compilation inside loop.' },
+      { path: 'src/c.ts', severity: 'low', content: 'Unused fallback branch.' },
+    ],
+  }))
+  assert.deepEqual(parsed.findings, [
+    { file: 'src/a.ts', line: 12, priority: 'P1', text: 'Off-by-one read past array bounds.' },
+    { file: 'src/b.ts', line: 9, priority: 'P2', text: 'Repeated regex compilation inside loop.' },
+    { file: 'src/c.ts', line: 1, priority: 'P3', text: 'Unused fallback branch.' },
+  ])
+  assert.deepEqual(parsed.meta, { totalTokens: 14500, filesReviewed: 2, coverageComplete: true })
+
+  // Incomplete coverage or budget exceeded must fail closed so clean approval is never falsely unlocked.
+  assert.throws(() => parseOcrOutput(JSON.stringify({
+    status: 'complete',
+    summary: { files_reviewed: 1, budget_exceeded: true },
+    manifest: { terminal_state: 'complete', coverage: { failed: [{ path: 'big.ts', reason: 'budget' }] } },
+    comments: [],
+  })), /未覆盖/)
+  assert.throws(() => parseOcrOutput(JSON.stringify({ status: 'failed', message: 'timeout', comments: [] })), /未完整完成/)
+
+  const ruleJson = JSON.parse(buildOcrRuleFile(true))
+  assert.equal(ruleJson.rules[0].path, '**/*')
+  assert.equal(ruleJson.rules[0].merge_system_rule, true)
+  assert.match(ruleJson.rules[0].rule, /English prose/)
+  assert.match(ruleJson.rules[0].rule, /False-Positive Gate/)
+
+  const args = ocrReviewArgs({
+    repoDir: '/tmp/repo', outFile: '/tmp/out.json', ruleFile: '/tmp/rule.json',
+    backgroundFile: '/tmp/bg.md', from: 'base123', to: 'head456', model: 'gemini-4-neon', effort: 'high',
+  })
+  assert.ok(args.includes('--from') && args.includes('base123') && args.includes('--to') && args.includes('head456'))
+  assert.ok(args.includes('--model') && args.includes('gemini-4-neon') && args.includes('--effort') && args.includes('high'))
+  assert.ok(args.includes('--rule') && args.includes('/tmp/rule.json'))
+})
+
+test('Flight evaluation compares baseline vs OCR arms, computes overlap/inline rate, and aggregates across PRs', () => {
+  const diff = [
+    'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts',
+    '@@ -1,2 +1,4 @@', ' ctx', '+added line 2', '+added line 3', '+added line 4',
+  ].join('\n')
+  const evaluation = buildFlightEval({
+    head: 'a'.repeat(40), effort: 'medium', diff,
+    baseline: {
+      durationMs: 12000,
+      result: answer({
+        findings: [
+          { file: 'src/a.ts', line: 2, priority: 'P1', text: 'Null dereference' },
+          { file: 'src/a.ts', line: 10, priority: 'P3', text: 'Baseline-only finding' },
+        ],
+      }),
+    },
+    ocr: {
+      durationMs: 18500,
+      result: {
+        ...answer({
+          findings: [
+            { file: 'src/a.ts', line: 2, priority: 'P1', text: 'Null dereference' },
+            { file: 'src/a.ts', line: 3, priority: 'P2', text: 'OCR-only race condition' },
+          ],
+        }),
+        meta: { totalTokens: 21000, filesReviewed: 1, coverageComplete: true },
+      },
+    },
+  })
+  assert.equal(evaluation.baseline.inlineMatches, 1)
+  assert.equal(evaluation.ocr.inlineMatches, 2)
+  assert.deepEqual(evaluation.baseline.priorityCounts, { P1: 1, P2: 0, P3: 1 })
+  assert.deepEqual(evaluation.ocr.priorityCounts, { P1: 1, P2: 1, P3: 0 })
+  assert.deepEqual(evaluation.overlap, { shared: 1, baselineOnly: 1, ocrOnly: 1 })
+  assert.equal(evaluation.ocr.totalTokens, 21000)
+
+  const repo = project()
+  const summary = summarizeFlightEvals([review(repo, { flightEval: evaluation })])!
+  assert.equal(summary.prs, 1)
+  assert.equal(summary.ocrSucceeded, 1)
+  assert.equal(summary.baselineFindings, 2)
+  assert.equal(summary.ocrFindings, 2)
+  assert.equal(summary.shared, 1)
+  assert.equal(summary.totalOcrTokens, 21000)
 })

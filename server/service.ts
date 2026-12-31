@@ -5,6 +5,7 @@ import { acceptedReviewFocuses, planIssue, reviewers } from '../shared/review'
 import { allowsWorkflow, autoReviews, canEdit, canReviewComment, isWork, manualReviewReason, recentReviewActivity, reviewAuthorKey, reviewBatchLimit, reviewToken, updateReviewRules, type Diagnostics, type DiffPreview, type Project, type ReviewBatchResult, type Settings, type WorkItem } from '../shared/model'
 import { codexProgram, type Assistant } from './codex'
 import { claudeProgram } from './claude'
+import { ocrVersion } from './ocr'
 import { checkReviewModels, localAssistant } from './review'
 import { Conversations, type ThreadReader } from './conversations'
 import { validIdentity } from './auth'
@@ -38,6 +39,8 @@ const settingsSchema = z.object({
   root: z.string().trim().min(1).max(900), interval: z.number().int().min(30).max(86400),
   reviewRules: z.array(ruleTarget.extend({ enabled: z.boolean(), account: short.optional(), passes: reviewPasses })).max(300), autoReviewLocal: z.boolean(),
   onlyAutoReviews: z.boolean().optional(),
+  ocrMode: z.enum(['off', 'flight', 'on']).optional(),
+  ocrEffort: z.enum(['low', 'medium', 'high']).optional(),
   autoValidate: z.boolean(), autoFix: z.boolean(), autoReply: z.boolean(),
   pullTasks: z.boolean(), pullIssues: z.boolean(), autoImplement: z.boolean(),
   routes: z.record(z.string().min(1).max(400), z.string().max(100)), githubIdentity: ghRef, azureIdentity: adoRef,
@@ -73,7 +76,7 @@ export class Service {
     this.worker = new Worker(store, assistant ?? localAssistant(store.home), factory, this.conversations, this.ownership, () => this.wake())
     this.approvals = new ManualApprovals(store)
     this.diagnostics = {
-      codex: '检测中', claude: '检测中', git: '检测中', database: store.location, syncing: [],
+      codex: '检测中', claude: '检测中', ocr: '检测中', git: '检测中', database: store.location, syncing: [],
       githubHook: !!process.env.REVIEWFLOW_GITHUB_WEBHOOK_SECRET, azureHook: !!process.env.REVIEWFLOW_ADO_WEBHOOK_SECRET,
       identities: Object.keys(process.env).filter(key => credentialPattern.test(key) && process.env[key]),
     }
@@ -83,7 +86,9 @@ export class Service {
     this.store.recover()
     this.worker.enforceReviewRules()
     const info = (program: string) => run(program, ['--version'], { timeout: 10000 }).then(value => value.trim().slice(0, 100), () => '不可用')
-    ;[this.diagnostics.git, this.diagnostics.codex, this.diagnostics.claude] = await Promise.all([info('git'), info(codexProgram()), info(claudeProgram())])
+    ;[this.diagnostics.git, this.diagnostics.codex, this.diagnostics.claude, this.diagnostics.ocr] = await Promise.all([
+      info('git'), info(codexProgram()), info(claudeProgram()), ocrVersion(),
+    ])
     this.store.version++
     this.poll = setInterval(() => {
       if (!this.syncPromise && Date.now() >= (this.diagnostics.nextSync || 0)) this.sync()
@@ -209,7 +214,13 @@ export class Service {
     for (const project of Object.values(settings.routes)) if (project && !this.store.get('project', project)) throw new InputError('映射的仓库不存在。')
     const previous = this.store.settings
     this.store.transaction(() => {
-      this.store.put('config', { ...settings, onlyAutoReviews: settings.onlyAutoReviews ?? previous.onlyAutoReviews, reviewRules: previous.reviewRules })
+      this.store.put('config', {
+        ...settings,
+        onlyAutoReviews: settings.onlyAutoReviews ?? previous.onlyAutoReviews,
+        ocrMode: settings.ocrMode ?? previous.ocrMode,
+        ocrEffort: settings.ocrEffort ?? previous.ocrEffort,
+        reviewRules: previous.reviewRules,
+      })
       for (const item of this.store.rows('item')) {
         if (!item.project && item.area && !item.closed && previous.routes[item.area] !== settings.routes[item.area] && !item.linkedRepo && !item.choices?.length) {
           ingestTask(this.store, { ...item, question: undefined })
@@ -225,7 +236,9 @@ export class Service {
     const passes = reviewPasses.unwrap().parse(value)
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(70000)])
-    const result = checkReviewModels(this.worker.assistant, passes, signal)
+    const settings = this.store.settings
+    const engine = settings.ocrMode === 'on' ? 'ocr' : 'native'
+    const result = checkReviewModels(this.worker.assistant, passes, signal, { engine, ocrEffort: settings.ocrEffort })
     this.modelCheck = { controller, result }
     try { return await result } finally { this.modelCheck = undefined }
   }

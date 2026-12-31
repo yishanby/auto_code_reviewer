@@ -263,6 +263,18 @@ a.commit-sha:hover code { text-decoration: underline; }
 .finding.resolved { opacity: .76; background: #fafbfd; border-color: #dde3ee; }
 .finding-resolution { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-weight: 560; padding: 1px 7px; border-radius: 999px; background: #e9faf2; color: #126f4e; margin-left: 4px; white-space: nowrap; }
 .finding-link { margin-left: auto; font-size: 11.5px; white-space: nowrap; }
+.ocr-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
+.ocr-controls .select-wrap { min-width: 155px; }
+.flight-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 24px; border-top: 1px solid var(--line); background: #f7f5ff; font-size: 12px; color: var(--secondary); }
+.flight-bar strong { display: inline-flex; align-items: center; gap: 5px; color: var(--brand-ink); font-size: 12.5px; }
+.flight-bar .link { margin-left: auto; font-size: 12px; }
+.flight-eval { border: 1px solid #dfd9fb; border-radius: 10px; padding: 13px 15px; background: #faf9ff; display: flex; flex-direction: column; gap: 10px; }
+.flight-eval-head { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 13px; }
+.flight-eval-head strong { display: inline-flex; align-items: center; gap: 6px; color: var(--brand-ink); }
+.flight-overlap { display: flex; flex-wrap: wrap; gap: 6px; }
+.flight-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.flight-table th, .flight-table td { text-align: left; padding: 6px 8px; border-top: 1px solid #e8e4fa; }
+.flight-table th { color: var(--muted); font-weight: 550; border-top: 0; }
 .commit-row { border: 1px solid var(--line); border-radius: 9px; padding: 10px 13px; background: #fff; }
 .commit-main { display: flex; flex-direction: column; gap: 4px; }
 .commit-top { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12px; }
