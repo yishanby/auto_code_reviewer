@@ -1228,3 +1228,82 @@ test('pausing a project prevents queued work without removing its activity or ch
   assert.equal(store.get('project', repo.id)?.enabled, false)
   assert.ok(store.messages(item.session).length)
 })
+
+test('Worker executes ocrMode flight (publishes only control, isolates shadow OCR failures) and ocrMode on', async context => {
+  const calls: { engine?: string; reviewer?: string }[] = []
+  const posted: string[] = []
+  let failOcr = false
+  const { service, store } = setup(context, async request => {
+    calls.push({ engine: request.engine, reviewer: request.pass?.reviewer })
+    if (request.engine === 'ocr') {
+      if (failOcr) throw new Error('OCR gateway timeout')
+      return {
+        ...answer({
+          summary: 'OCR complete',
+          findings: [{ file: 'invite.mjs', line: 1, priority: 'P2', text: `OCR finding from ${request.pass?.reviewer || 'default'}` }],
+        }),
+        meta: { totalTokens: 5000, filesReviewed: 1, coverageComplete: true },
+      }
+    }
+    return answer({
+      summary: 'Native complete',
+      findings: [{ file: 'invite.mjs', line: 1, priority: 'P2', text: `Native finding from ${request.pass?.reviewer || 'default'}` }],
+    })
+  }, {
+    ...mockProvider,
+    async review(_item, body) { posted.push(body) },
+  })
+  const path = await sampleSource(store.home)
+  const repo = project({ path, mode: 'comment', reviewMode: 'comment' })
+  const { head, base } = await localReview({ ...repo, platform: 'local' })
+  await git(path, ['remote', 'add', 'origin', `https://github.com/${repo.slug}.git`])
+  const pr = review(repo, { head, base })
+  const passes = defaultPasses.slice(0, 2)
+  store.put('config', {
+    ...store.settings,
+    ocrMode: 'flight',
+    ocrEffort: 'low',
+    reviewRules: [{ project: repo.id, author: 'github:taylor', enabled: true, passes }],
+  })
+  reconcile(store, [feed(repo, [pr])])
+  await settle(service)
+
+  const afterFlight = store.get('item', pr.id)!
+  assert.equal(afterFlight.state, 'done')
+  assert.equal(calls.filter(c => c.engine === 'native').length, 2)
+  assert.equal(calls.filter(c => c.engine === 'ocr').length, 2)
+  assert.equal(posted.length, 2)
+  assert.ok(posted.every(body => body.includes('Native finding')))
+  assert.ok(posted.every(body => !body.includes('OCR finding')))
+  assert.ok(afterFlight.flightEval)
+  assert.equal(afterFlight.flightEval!.baseline.state, 'done')
+  assert.equal(afterFlight.flightEval!.ocr.state, 'done')
+  assert.equal(afterFlight.flightEval!.ocr.totalTokens, 10000)
+  assert.equal(afterFlight.reviewHistory?.at(-1)?.engine, 'flight')
+  assert.ok(afterFlight.reviewHistory?.at(-1)?.flightEval)
+
+  failOcr = true
+  calls.length = 0
+  service.reviewOnce({ item: pr.id, token: reviewToken(afterFlight), previous: afterFlight.lastJob || '' })
+  await settle(service)
+  const afterShadowFail = store.get('item', pr.id)!
+  assert.equal(afterShadowFail.state, 'done')
+  assert.equal(afterShadowFail.flightEval?.baseline.state, 'done')
+  assert.equal(afterShadowFail.flightEval?.ocr.state, 'failed')
+  assert.match(afterShadowFail.flightEval?.ocr.error || '', /OCR gateway timeout/)
+
+  failOcr = false
+  calls.length = 0
+  posted.length = 0
+  store.put('config', { ...store.settings, ocrMode: 'on' })
+  const pr2 = review(repo, { id: 'gh-2', session: 'gh-2', number: 13, head, base })
+  reconcile(store, [feed(repo, [pr, pr2])])
+  await settle(service)
+  const afterOn = store.get('item', pr2.id)!
+  assert.equal(afterOn.state, 'done')
+  assert.equal(calls.filter(c => c.engine === 'native').length, 0)
+  assert.equal(calls.filter(c => c.engine === 'ocr').length, 2)
+  assert.equal(posted.length, 2)
+  assert.ok(posted.every(body => body.includes('OCR finding')))
+  assert.equal(afterOn.reviewHistory?.at(-1)?.engine, 'ocr')
+})

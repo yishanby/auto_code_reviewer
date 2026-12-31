@@ -1,4 +1,4 @@
-import { autoReviews, legacyReviewEntry, openFindings, recentReviewActivity, resolvedFindings, reviewBlocker, reviewToken, reviewWindowDays, type Comment, type Finding, type FindingResolution, type ReviewHistoryEntry, type Settings, type TaskRun, type WorkItem } from '../shared/model'
+import { autoReviews, legacyReviewEntry, openFindings, recentReviewActivity, resolvedFindings, reviewBlocker, reviewToken, reviewWindowDays, type Comment, type Finding, type FindingResolution, type ReviewFlightEval, type ReviewHistoryEntry, type Settings, type TaskRun, type WorkItem } from '../shared/model'
 import { reviewerName, type ReviewReport } from '../shared/review'
 import type { AssistantOutput } from './codex'
 import type { PlatformClient } from './providers/api'
@@ -92,7 +92,7 @@ export function queueReview(store: Store, item: WorkItem, trial: boolean) {
   store.enqueue(item, 'review', item.reviewRound ? `${token}:${item.reviewRound}` : token, '', !trial)
 }
 
-function addedLines(diff: string, targets: Set<string>) {
+export function addedLines(diff: string, targets: Set<string>) {
   const added = new Set<string>()
   let file = ''
   let line = 0
@@ -169,6 +169,8 @@ interface ReviewContext {
   diff?: string
   signal?: AbortSignal
   commenting: boolean
+  engine?: 'native' | 'ocr' | 'flight'
+  flightEval?: ReviewFlightEval
   stage: (name: string) => void
   assertCurrent: () => void
   refresh: () => void
@@ -188,17 +190,18 @@ function appendHistory(store: Store, item: WorkItem, entry: Omit<ReviewHistoryEn
   return history.slice(-50)
 }
 
-export async function completeReview({ store, item, job, client, commenting, stage, assertCurrent, refresh, diff = '', signal }: ReviewContext,
+export async function completeReview({ store, item, job, client, commenting, engine, flightEval, stage, assertCurrent, refresh, diff = '', signal }: ReviewContext,
   result: AssistantOutput, reports?: ReviewReport[]) {
   if (item.kind !== 'review') throw new Error('只能评审他人 PR 或本地变更。')
   const token = reviewToken(item)
-  const patch = { reviewReports: reports, findings: result.findings }
+  const patch = { reviewReports: reports, findings: result.findings, ...(flightEval ? { flightEval } : {}) }
   const failures = reports?.filter(report => report.state === 'failed')
   if (failures?.length) {
     const note = `${failures.map(reviewerName).join('、')} 评审失败，未发布或生成待批准标识。${failures[0].summary}`
     const reviewHistory = appendHistory(store, item, {
       token, head: item.head, base: item.base, finished: Date.now(), state: 'failed', note,
       summary: result.summary, findings: result.findings, reports, published: false, automatic: job?.automatic, job: job?.id,
+      ...(engine ? { engine } : {}), ...(flightEval ? { flightEval } : {}),
     })
     return { state: 'failed' as const, note, patch: { ...patch, reviewHistory } }
   }
@@ -235,6 +238,7 @@ export async function completeReview({ store, item, job, client, commenting, sta
       const reviewHistory = appendHistory(store, item, {
         token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
         summary: result.summary, findings: finalFindings, reports, published: true, automatic: job?.automatic, job: job?.id,
+        ...(engine ? { engine } : {}), ...(flightEval ? { flightEval } : {}),
       })
       return { state: 'done' as const, note, patch: { ...patch, findings: finalFindings, reviewed: token, summary: result.summary, reviewHistory } }
     }
@@ -257,6 +261,7 @@ export async function completeReview({ store, item, job, client, commenting, sta
   const reviewHistory = appendHistory(store, item, {
     token, head: item.head, base: item.base, finished: Date.now(), state: 'done', note,
     summary: result.summary, findings: finalFindings, reports, published, automatic: job?.automatic, job: job?.id,
+    ...(engine ? { engine } : {}), ...(flightEval ? { flightEval } : {}),
   })
   return { state: 'done' as const, note, patch: { ...patch, findings: finalFindings, reviewed: token, summary: result.summary, reviewHistory } }
 }

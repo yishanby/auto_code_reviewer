@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, CodeXml, FolderPlus, GitPullRequest, ListFilter, LoaderCircle, MessageSquare, Plus, RefreshCw, Search, Sparkles, Timer, X } from 'lucide-react'
-import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, reviewWindowDays, visibleInReviewList, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
+import { autoReviews, buildStatus, currentReview, isWork, jobNames, label, manualReviewReason, needsApproval, platformName, reviewAuthorKey, reviewAuthors, reviewBatchLimit, reviewRequest, reviewWindowDays, summarizeFlightEvals, visibleInReviewList, type Project, type ReviewBatchResult, type WorkItem } from '../../shared/model'
 import { timeAgo } from '../domain'
 import { ApprovalFilter } from '../ApprovalBadge'
 import { ReviewSelection } from '../ReviewRules'
@@ -206,6 +206,7 @@ export function Dashboard() {
   }).sort((left, right) => (left.updated - right.updated) * (filter.asc ? 1 : -1))
   const eligible = scope === 'review' ? visible.filter(item => !manualReviewReason(item, findProject(data, item))) : []
   const picked = eligible.filter(item => selection.has(selectionKey(item)))
+  const flightSummary = scope === 'review' ? summarizeFlightEvals(list) : undefined
   const errors = data.projects.filter(project => project.enabled && project.syncError)
   const syncing = !!data.diagnostics.syncing.length
   const pending = [filter.status, filter.build, !activeOnly && filter.archived, filter.approvals].filter(Boolean).length
@@ -241,6 +242,16 @@ export function Dashboard() {
       </div></div>
       {scope === 'review' && <ReviewToolbar eligible={eligible} picked={picked} choose={choose} author={selected} local={filter.person === 'local'}
         approvalCount={visible.filter(needsApproval).length} selected={filter.approvals} toggle={() => update({ approvals: !filter.approvals })} />}
+      {scope === 'review' && (flightSummary || data.settings.ocrMode === 'flight' || data.settings.ocrMode === 'on') && <div className="flight-bar">
+        <strong><Sparkles size={14} />{data.settings.ocrMode === 'flight' ? 'OCR Flight 评估中' : data.settings.ocrMode === 'on' ? 'OCR 引擎已全量开启' : 'OCR Flight 评估汇总'}</strong>
+        {flightSummary ? <>
+          <span>已评估 {flightSummary.prs} 个 PR（OCR 成功 {flightSummary.ocrSucceeded}{flightSummary.ocrFailed ? ` · 失败 ${flightSummary.ocrFailed}` : ''}）</span>
+          <span>平均耗时：原生 {(flightSummary.avgBaselineMs / 1000).toFixed(1)}s vs OCR {(flightSummary.avgOcrMs / 1000).toFixed(1)}s</span>
+          <span>发现：原生 {flightSummary.baselineFindings}（行内 {flightSummary.baselineInline}） vs OCR {flightSummary.ocrFindings}（行内 {flightSummary.ocrInline}）</span>
+          <span>共识 {flightSummary.shared} · 仅原生 {flightSummary.baselineOnly} · 仅 OCR {flightSummary.ocrOnly}</span>
+        </> : <span>当前还没有完成 Flight 对比的 PR，触发评审后将自动生成逐 PR 评估。</span>}
+        <button className="link" onClick={() => go('rules')}>引擎设置</button>
+      </div>}
       <table className={`work-table ${tasks ? 'tasks' : scope === 'mine' ? 'mine' : 'reviews'}`}>
         <thead><tr><th>{tasks ? '任务' : scope === 'mine' ? 'Pull Request' : 'Pull Request / 本地变更'}</th><th>状态</th><th>{tasks ? '目标仓库' : '构建'}</th>
           <th>{tasks ? '优先级' : scope === 'mine' ? '批准人' : '创建人'}</th><th>{tasks ? 'PR / WT' : scope === 'review' ? '评论 / 建议' : '评论'}</th>

@@ -38,6 +38,7 @@ export function ingestPr(store: Store, remote: WorkItem, project: Project, findi
     state: previous?.state ?? 'idle', note: previous?.note ?? '', reviewed: previous?.reviewed, lastJob: previous?.lastJob,
     reviewReports: previous?.reviewReports, reviewRound: previous?.reviewRound,
     reviewHistory: previousHistory?.length ? previousHistory.slice(-50) : undefined,
+    flightEval: changed ? undefined : previous?.flightEval,
     commits: changed ? undefined : previous?.commits,
     commitsHead: changed ? undefined : previous?.commitsHead,
     question: previous?.question, choices: previous?.choices, summary: previous?.summary, findings: previous?.findings,

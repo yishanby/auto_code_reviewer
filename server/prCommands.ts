@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { allowsWorkflow, canReviewComment, currentReview, needsApproval, openFindings, resolvedFindings, reviewAuthorKey, reviewAuthors, reviewRequest, reviewRounds, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
+import { allowsWorkflow, canReviewComment, currentReview, needsApproval, openFindings, resolvedFindings, reviewAuthorKey, reviewAuthors, reviewRequest, reviewRounds, summarizeFlightEvals, visibleInReviewList, type Project, type Settings, type WorkItem } from '../shared/model'
 import { identity } from './auth'
 import { localEditBlocker } from './ownPr'
 import { ownershipCommand } from './ownership'
@@ -73,7 +73,11 @@ function manageRules(service: Service, input: z.output<typeof ruleCommand>) {
   const repos = new Map(projects.map(repo => [repo.id, repo]))
   if (input.action === 'rules') {
     const rules = settings.reviewRules.map(({ project, author }) => remoteRule(settings, repos.get(project), project, author))
-    return { rules, local: localRule(settings, projects), onlyAutoReviews: !!settings.onlyAutoReviews }
+    return {
+      rules, local: localRule(settings, projects), onlyAutoReviews: !!settings.onlyAutoReviews,
+      ocrMode: settings.ocrMode ?? 'off', ocrEffort: settings.ocrEffort ?? 'medium',
+      flightSummary: summarizeFlightEvals(store.rows('item')),
+    }
   }
   if (input.action === 'targets') {
     const authors = [...reviewAuthors(store.rows('item'), true).values()].filter(item => {
@@ -159,6 +163,7 @@ export function prCommand(service: Service, value: unknown) {
       comments: item.kind === 'mine' ? item.comments.filter(c => c.incoming && !c.resolved)
         .map(({ id, author, body, location, decision, applied, published }) => ({ id, author, body, location, decision, applied, published })) : undefined,
       review: currentReview(item) ? { summary: item.summary, findings: item.findings, openFindings: openFindings(item).length, resolvedFindings: resolvedFindings(item).length } : undefined,
+      flightEval: item.flightEval,
       reviewHistory: reviewRounds(item),
       commits: item.commits,
     }

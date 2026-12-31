@@ -3,6 +3,8 @@ import type { Reviewer, ReviewPass, ReviewReport } from './review'
 export type Platform = 'local' | 'github' | 'azure'
 export type Mode = 'review' | 'comment' | 'edit' | 'publish'
 export type Verification = 'none' | 'auto' | 'node' | 'npm' | 'pytest' | 'dotnet' | 'cargo'
+export type OcrMode = 'off' | 'flight' | 'on'
+export type OcrEffort = 'low' | 'medium' | 'high'
 export type Kind = 'mine' | 'review' | 'task' | 'issue'
 export type JobKind = 'review' | 'validate' | 'implement' | 'edit' | 'answer' | 'chat' | 'publish'
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'superseded' | 'cancelled'
@@ -35,6 +37,8 @@ export interface Settings {
   interval: number
   reviewRules: ReviewRule[]
   onlyAutoReviews?: boolean
+  ocrMode?: OcrMode
+  ocrEffort?: OcrEffort
   autoReviewLocal: boolean
   autoValidate: boolean
   autoFix: boolean
@@ -126,6 +130,30 @@ export interface CommitEntry {
   url?: string
 }
 
+export interface FlightArmMetrics {
+  state: 'done' | 'failed' | 'waiting'
+  durationMs: number
+  summary?: string
+  error?: string
+  findings: Finding[]
+  reports?: ReviewReport[]
+  priorityCounts: { P1: number; P2: number; P3: number }
+  inlineMatches: number
+  totalTokens?: number
+  filesReviewed?: number
+  coverageComplete?: boolean
+}
+
+export interface ReviewFlightEval {
+  mode: 'flight'
+  effort: OcrEffort
+  head: string
+  finished: number
+  baseline: FlightArmMetrics
+  ocr: FlightArmMetrics
+  overlap: { shared: number; baselineOnly: number; ocrOnly: number }
+}
+
 export interface ReviewHistoryEntry {
   round: number
   token: string
@@ -141,6 +169,8 @@ export interface ReviewHistoryEntry {
   published?: boolean
   automatic?: boolean
   job?: string
+  engine?: 'native' | 'ocr' | 'flight'
+  flightEval?: ReviewFlightEval
 }
 
 export interface WorkItem {
@@ -191,6 +221,7 @@ export interface WorkItem {
   reviewRound?: number
   reviewReports?: ReviewReport[]
   reviewHistory?: ReviewHistoryEntry[]
+  flightEval?: ReviewFlightEval
   commits?: CommitEntry[]
   commitsHead?: string
   summary?: string
@@ -276,6 +307,7 @@ export interface Checkout {
 export interface Diagnostics {
   codex: string
   claude?: string
+  ocr?: string
   git: string
   database: string
   githubHook: boolean
@@ -507,4 +539,71 @@ export function compareFindings(previous: Finding[], current: Finding[]) {
   }
   const fixed = previous.filter((_, index) => !matchedPrevious.has(index))
   return { fixed, open, added }
+}
+
+export interface FlightAggregateSummary {
+  prs: number
+  ocrSucceeded: number
+  ocrFailed: number
+  avgBaselineMs: number
+  avgOcrMs: number
+  baselineFindings: number
+  ocrFindings: number
+  baselineInline: number
+  ocrInline: number
+  shared: number
+  baselineOnly: number
+  ocrOnly: number
+  totalOcrTokens: number
+}
+
+export function summarizeFlightEvals(items: WorkItem[]): FlightAggregateSummary | undefined {
+  const evals = items
+    .map(item => item.flightEval ?? [...(item.reviewHistory ?? [])].reverse().find(entry => entry.flightEval)?.flightEval)
+    .filter((entry): entry is ReviewFlightEval => !!entry)
+  if (!evals.length) return undefined
+  let ocrSucceeded = 0
+  let ocrFailed = 0
+  let baselineMs = 0
+  let ocrMs = 0
+  let baselineFindings = 0
+  let ocrFindings = 0
+  let baselineInline = 0
+  let ocrInline = 0
+  let shared = 0
+  let baselineOnly = 0
+  let ocrOnly = 0
+  let totalOcrTokens = 0
+  for (const entry of evals) {
+    baselineMs += entry.baseline.durationMs
+    ocrMs += entry.ocr.durationMs
+    baselineFindings += entry.baseline.findings.length
+    baselineInline += entry.baseline.inlineMatches
+    if (entry.ocr.state === 'done') {
+      ocrSucceeded++
+      ocrFindings += entry.ocr.findings.length
+      ocrInline += entry.ocr.inlineMatches
+      shared += entry.overlap.shared
+      baselineOnly += entry.overlap.baselineOnly
+      ocrOnly += entry.overlap.ocrOnly
+      totalOcrTokens += entry.ocr.totalTokens ?? 0
+    } else if (entry.ocr.state === 'failed') {
+      ocrFailed++
+    }
+  }
+  return {
+    prs: evals.length,
+    ocrSucceeded,
+    ocrFailed,
+    avgBaselineMs: Math.round(baselineMs / evals.length),
+    avgOcrMs: Math.round(ocrMs / evals.length),
+    baselineFindings,
+    ocrFindings,
+    baselineInline,
+    ocrInline,
+    shared,
+    baselineOnly,
+    ocrOnly,
+    totalOcrTokens,
+  }
 }
